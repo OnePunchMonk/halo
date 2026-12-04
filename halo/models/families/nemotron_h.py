@@ -202,6 +202,51 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+_fused_logged: list[bool] = []
+
+
+@functools.cache
+def _fused_ssd():
+    """The vendored kernels, or ``None`` where causal-conv1d's CUDA functions are missing; imported on first use."""
+    from halo.kernels.mamba_ssd import ssd_combined
+
+    if ssd_combined.causal_conv1d_fwd_function is None:
+        if is_global_main_process():
+            logger.warning(
+                "causal-conv1d's CUDA functions are missing: Nemotron-H's Mamba layers keep the eager scan, "
+                "without the fused conv, scan and gated norm."
+            )
+        return None
+    return ssd_combined
+
+
+def _fused_mixer_forward(mixer, hidden_states: torch.Tensor) -> torch.Tensor | None:
+    """Conv, scan and gated norm in one kernel, with in_proj and out_proj called as modules so their adapters apply;
+    ``None`` where the kernels are unavailable. Upstream's own fused call would read out_proj.weight past an adapter."""
+    ssd = _fused_ssd()
+    if ssd is None:
+        return None
+    projected = mixer.in_proj(hidden_states)
+    scanned = ssd.conv_scan_gated_norm(
+        projected,
+        mixer.conv1d.weight.squeeze(1),
+        mixer.conv1d.bias,
+        mixer.dt_bias,
+        -torch.exp(mixer.A_log.float()),
+        mixer.D,
+        mixer.chunk_size,
+        mixer.time_step_limit,
+        mixer.norm.weight,
+        mixer.norm.variance_epsilon,
+        mixer.head_dim,
+        mixer.n_groups,
+    )
+    if not _fused_logged and is_global_main_process():
+        _fused_logged.append(True)
+        logger.info("Nemotron-H Mamba layers: fused conv, scan and gated norm (vendored mamba-ssm SSD kernels)")
+    return mixer.out_proj(scanned.to(hidden_states.dtype))
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -213,13 +258,27 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        # Training rows of one document each take the fused kernel; packed rows (seq_idx), padded batches and cached
+        # decoding keep the per-document eager scan. seq_idx is the only kwarg the eager Mamba path reads: the
+        # cu_seq_lens_* a flash-attention collator adds for the attention layers reach here too and change nothing.
+        if (
+            self.training
+            and cache is None
+            and attention_mask is None
+            and hidden_states.is_cuda
+            and kwargs.get("seq_idx") is None
+            and self.activation == "silu"
+        ):
+            fused = _fused_mixer_forward(self, hidden_states)
+            if fused is not None:
+                return fused
+        return original_forward(self, hidden_states, cache, attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
