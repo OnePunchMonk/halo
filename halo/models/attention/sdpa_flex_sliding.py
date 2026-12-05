@@ -1,5 +1,6 @@
 """The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+tiled causal attention from a few thousand tokens, matmul attention within its budget below or, on packed rows past
+it, mem-efficient attention per document; the rest on ``sdpa``."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -23,6 +24,7 @@ from halo.models.attention.selection import (
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
+from halo.models.attention.tiled_causal_attention import tiled_causal_attention, warm_tiled_causal_attention_kernels
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,9 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
+# Tiled causal attention beats the matmul path from about 2,500 tokens per row on an H200 and loses below.
+TILED_MIN_TOKENS = 3072
+_TILED_DTYPES = (torch.bfloat16, torch.float16)
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -49,6 +54,18 @@ _SM100_SLIDING_KERNEL_OPTIONS = {
     "num_stages": 2,
 }
 _TUNED_HEAD_DIM = 256
+# Hopper's tiles, the fastest of tests/gpu/profiling/benchmark_flex_sliding_tuning.py's sweep on H200 (1.41x forward
+# plus backward over FlexAttention's defaults, 2k to 32k).
+_SM90_SLIDING_KERNEL_OPTIONS: dict[str, int] | None = {
+    "BLOCK_M": 128,
+    "BLOCK_N": 64,
+    "BLOCK_M1": 64,
+    "BLOCK_N1": 64,
+    "BLOCK_M2": 64,
+    "BLOCK_N2": 64,
+    "num_warps": 8,
+    "num_stages": 2,
+}
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -177,6 +194,16 @@ def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     ]
 
 
+def _sliding_kernel_options(query: torch.Tensor) -> dict[str, int] | None:
+    """The tuned tiles of the running architecture for a 16-bit head of ``_TUNED_HEAD_DIM``, else ``None``. One choice
+    per process: a length-dependent one would be a guard the compiled kernel recompiles on."""
+    if query.dtype not in (torch.bfloat16, torch.float16) or query.shape[-1] != _TUNED_HEAD_DIM:
+        return None
+    if is_blackwell_gpu():
+        return _SM100_SLIDING_KERNEL_OPTIONS
+    return _SM90_SLIDING_KERNEL_OPTIONS if is_hopper_gpu() else None
+
+
 def _block_sparse_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -192,10 +219,7 @@ def _block_sparse_attention(
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
-    tuned = (
-        query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
-    )
-    kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
+    kernel_options = _sliding_kernel_options(query)
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         out = torch.cat(
@@ -407,6 +431,22 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
     )
 
 
+def _tiled_serves(module, query, key, value, attention_mask, is_causal) -> bool:
+    """An unmasked causal call of heads wider than 256 over equal-length rows of at least ``TILED_MIN_TOKENS`` tokens,
+    run at a 16-bit dtype (the autocast dtype under autocast, as ``to_autocast_dtype`` casts them)."""
+    device_type = query.device.type
+    run_dtype = torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else query.dtype
+    return (
+        attention_mask is None
+        and (module.is_causal if is_causal is None else is_causal)
+        and run_dtype in _TILED_DTYPES
+        and query.shape[-1] > FLASH_MAX_HEAD_DIM
+        and query.shape[-2] >= TILED_MIN_TOKENS
+        and query.shape[-2] == key.shape[-2] == value.shape[-2]
+        and query.shape[1] % key.shape[1] == 0
+    )
+
+
 def flex_sliding_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -438,6 +478,8 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    if mem_efficient_only and _tiled_serves(module, query, key, value, attention_mask, is_causal):
+        return tiled_causal_attention(query, key, value, scale), None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
@@ -510,10 +552,17 @@ def warm_flex_sliding_kernels(
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     calls = flex_attention_calls(model)
-    if not calls:  # no graph for a later mode to miss
+    warms_tiled = has_head_dim_beyond_flash(model.config) and dtype in _TILED_DTYPES
+    if not calls and not warms_tiled:  # no graph for a later mode to miss
         return
     if device is None:
+        if not torch.cuda.is_available():  # a load with no GPU warms nothing
+            return
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if warms_tiled:
+        warm_tiled_causal_attention_kernels(dtype=dtype, device=device)
+    if not calls:
+        return
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         seq = 2 * span + 3  # past the window and a tile, off the tile edge (the padded path)

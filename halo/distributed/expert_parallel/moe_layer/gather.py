@@ -12,6 +12,7 @@ from typing import ClassVar
 import torch
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.moe_layer.placement import require_canonical
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.moe.expert_layout import ExpertLayout, to_hub_expert_tensors
 from halo.models.moe.expert_lora_spec import expert_lora_delta
@@ -83,6 +84,7 @@ class EPGatherMixin:
         drops them and joins the collective anyway, raising past the last one, so its peers never pair with the wrong
         tensor. With nothing to drop the failure is the peers' own footprint and raises at once, which they wait out
         until the NCCL watchdog fires, as for any rank that fails to allocate its receive."""
+        require_canonical(self)
         if dst is not None and not group_holds_rank(self.ep_config.process_group, dst):
             return {}
         gathered = {}

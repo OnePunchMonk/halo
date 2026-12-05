@@ -578,6 +578,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_gated_residual_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_fla_l2norm_constant_nb.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_sdpa_flex_sliding.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
+    "kernels/test_tiled_causal_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_reward_scorer_flex_sliding.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=900
     ),
@@ -3132,12 +3133,14 @@ _UNMANIFESTED_BENCHMARKS = {
     "optimizers/bench_muon_qwen3_5.py",
     "profiling/bench_ep_arena_headroom.py",
     "profiling/bench_ep_buffer_backends.py",
+    "profiling/benchmark_adamw_launch.py",
     "profiling/benchmark_attention_implementations.py",
     "profiling/benchmark_attention_scaling.py",
     "profiling/benchmark_collators.py",
     "profiling/benchmark_collectives.py",
     "profiling/benchmark_convergence.py",
     "profiling/benchmark_first_call.py",
+    "profiling/benchmark_flex_sliding_tuning.py",
     "profiling/benchmark_gated_residual.py",
     "profiling/benchmark_gemma4_attention.py",
     "profiling/benchmark_grouped_mm.py",

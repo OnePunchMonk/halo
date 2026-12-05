@@ -141,6 +141,8 @@ class MoEFamilySpec:
     # The release's packed expert layout, one slot per projection, which ``frozen_quantized_experts`` keeps: the lazy
     # loader fills the slots and the EP layer builds its frozen banks from them.
     frozen_expert_slots: tuple[FrozenExpertSlot, ...] = ()
+    # Training steps whose routing fits a load-balanced expert placement under EP; None keeps the canonical one.
+    rebalance_experts_after_steps: int | None = None
     # Why expert adapters trained over those frozen banks have no export, which refuses expert LoRA targets there.
     frozen_expert_lora_refusal: str | None = None
     # A composite transformers' CausalLM mapping does not name: ``text_only_model`` builds its text sub-config's class.
@@ -248,6 +250,8 @@ GEMMA4 = MoEFamilySpec(
     supports_fp32_non_ep_params=False,
     # The sibling router passes only pre-weighted (indices, weights), with nothing to re-derive.
     supports_routing_replay=False,
+    # A trained router sends the busiest EP rank about 1.6x the mean expert load, which sets every combine's wait.
+    rebalance_experts_after_steps=2,
 )
 # The remote-code revisions spell the expert container ``routed_experts`` and the shared expert in the singular.
 GLM4 = MoEFamilySpec(

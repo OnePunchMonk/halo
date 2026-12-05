@@ -8,12 +8,15 @@ from transformers import TrainerCallback
 
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
+from halo.callbacks.expert_placement import ExpertPlacementCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
+from halo.models.moe.family_specs import find_moe_family_spec_for_config
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +91,11 @@ def build_run_callbacks(
                 log_every_n_steps=_metric_log_period(training_config),
             )
         )
+
+    family = find_moe_family_spec_for_config(model.config)
+    rebalance_after = family.rebalance_experts_after_steps if family is not None else None
+    if rebalance_after and parallelism_config.pp_size == 1 and env_flag("HALO_EP_REBALANCE", default=True):
+        callbacks.append(ExpertPlacementCallback(after_steps=rebalance_after))
 
     if args.enable_torch_profiler:
         callbacks.append(

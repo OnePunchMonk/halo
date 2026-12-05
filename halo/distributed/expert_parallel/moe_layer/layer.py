@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMi
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
+from halo.distributed.expert_parallel.moe_layer.placement import record_routing, to_physical
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
@@ -320,6 +321,9 @@ class EPMoELayerBase(
         if self._capture_routing:
             # Capture the global expert ids before dispatch localizes them; int16 (num_experts < 32768).
             self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+
+        record_routing(self, experts)
+        experts = to_physical(self, experts)
 
         if self.expert_tp_size > 1:
             # Both operands need the ETP backward sum; without either, the router and everything

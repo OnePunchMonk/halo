@@ -31,6 +31,7 @@ from halo.checkpoint.writing import (
 from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.moe_layer.placement import require_canonical
 from halo.distributed.lora_fold import lora_folded_data
 from halo.models.attention.gpt_oss_sinks import neutralized_gpt_oss_sinks
 from halo.models.external_tables import named_external_tables
@@ -310,6 +311,8 @@ def _rank_shard(model: torch.nn.Module, ep_layers, rank: int, *, keep_live_dtype
     """COLLECTIVE: this rank's experts under a ``.shard_<rank>`` suffix and, on rank 0, every replicated tensor; EP+TP
     DTensors resolve on every rank. Rank 0 and not the FS-aware save rank, since a non-shared multi-node save is
     refused."""
+    for _path, layer in ep_layers:
+        require_canonical(layer)
     cast = save_dtype_caster(model, keep_live_dtype=keep_live_dtype)
     # From ``expert_named_params()``, since a substring match misclassifies whole families.
     expert_names = {f"{path}.{name}" for path, layer in ep_layers for name, _ in layer.expert_named_params()}

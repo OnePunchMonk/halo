@@ -405,6 +405,12 @@ follow every later re-enable: `enable_scoped_gradient_checkpointing` wraps the m
 `disable_gradient_checkpointing`, whose exit restores a bare checkpoint from the args once per step.
 A layer that entered backward without a scope raises.
 
+## Expert placement rebalancing
+
+EP rank `r` owns experts `[r * E/ep, (r + 1) * E/ep)`, so the rank whose experts a trained router favours receives the most tokens and every combine waits for it. A family whose spec sets `rebalance_experts_after_steps` (Gemma 4: 2) counts each EP layer's routing for those steps, then `ExpertPlacementCallback` fits a placement per layer (heaviest experts first, each to the least-loaded rank with a free slot), all-gathers the expert weights, their grads and their optimizer state over the dispatch group, and keeps each rank's new slots (`halo/distributed/expert_parallel/moe_layer/placement.py`). The router still picks logical experts; one gather before the dispatch maps each pick to its slot, so routing, losses and batch digests are those of the canonical layout up to reduction order.
+
+Every save, `save_model` and the RL weight push run inside `canonical_expert_placement`, which moves the experts back for the write: checkpoints stay canonical, and a resume past the counted steps keeps the canonical placement. An expert gather or sharded save outside that scope raises. The placement stays canonical (logged once) under expert TP, expert LoRA, frozen expert banks or pipeline parallelism; `HALO_EP_REBALANCE=0` turns it off.
+
 ## Kernels
 
 Expert compute uses [Grouped GEMM](../optimization/grouped-gemm.md)

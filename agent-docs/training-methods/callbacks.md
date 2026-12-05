@@ -123,6 +123,10 @@ The contract is checked on the enabled tree, not the class declaration: a rename
 
 `bias_update` requires the EP layers (`ep_group_size > 1 or use_grouped_gemm`), so `expert_parallel_size=1` still qualifies with grouped GEMM on. Without those EP layers, and on a dense model, an explicit `bias_update` raises rather than balancing nothing, except on routers with a native buffer (Zaya). `bias_update_transient` is refused under pipeline parallelism.
 
+### ExpertPlacementCallback
+
+Added where the model's family spec sets `rebalance_experts_after_steps` and `pp_size == 1`: at the end of that step it re-places each EP layer's experts for load balance ([Expert placement rebalancing](../parallelism/expert-parallelism.md#expert-placement-rebalancing)).
+
 ### GradientCheckpointingPlanCallback
 
 `gradient_checkpointing_plan: auto` (`halo/callbacks/gradient_checkpointing_plan.py`, policy math in `halo/models/gradient_checkpointing_plan.py`) starts every launch fully checkpointed and measures its step 2, the first at the steady-state footprint (step 1 allocates the optimizer moments and runs the JIT warm-ups). From that one step it predicts the peak of every lighter policy (no checkpointing, then `every_n_layers` 8, 4, 3 and 2, each checkpointing more layers than the last) and applies the lightest whose prediction fits 85% of device memory (75% under EP, whose dropless routing moves the hot rank's receive count between steps).

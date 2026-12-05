@@ -17,6 +17,7 @@ from halo.checkpoint.hub_layout import export_conversions, reversed_export_trans
 from halo.diagnostics.profiling import log_cuda_memory
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes, ep_layer_classes_for_config
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
+from halo.distributed.expert_parallel.moe_layer.placement import canonical_expert_placement
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
@@ -637,7 +638,8 @@ def sync_weights_to_client(
     if sender is not None:
         sender.scope_co_load_groups(name for name, _ in model.named_modules())
     try:
-        gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision)
+        with canonical_expert_placement(model):
+            gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision)
     except BaseException:
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:

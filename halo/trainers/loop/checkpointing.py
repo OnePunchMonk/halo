@@ -33,6 +33,7 @@ from halo.checkpoint.parallel.sidecars import restore_balancing_biases, save_bal
 from halo.checkpoint.parallel.writing import save_pretrained_on_save_rank
 from halo.checkpoint.weights_source import config_schema_source, weights_read_at
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
+from halo.distributed.expert_parallel.moe_layer.placement import canonical_expert_placement
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.tokenizer_setup import pristine_model_max_length
@@ -67,7 +68,11 @@ class CheckpointingMixin:
 
     def save_model(self, output_dir: str = None, _internal_call: bool = False):
         """Save under ``pristine_model_max_length``, or the run's sequence budget pinned on the tokenizer would persist
-        as the exported model's served context."""
+        as the exported model's served context. Re-placed experts are written in their canonical slots."""
+        with canonical_expert_placement(self._top_level_model()):
+            self._save_model_in_place(output_dir, _internal_call)
+
+    def _save_model_in_place(self, output_dir: str | None, _internal_call: bool) -> None:
         output_dir = output_dir or self.args.output_dir
         # A mid-training save can see the transient unsharded params of a forward, which the optimizer never stepped.
         # Every writer would read them, and the PEFT path's DTensor probe would mis-route to rank-0 save_pretrained.
@@ -88,6 +93,13 @@ class CheckpointingMixin:
 
     def _load_from_checkpoint(
         self, resume_from_checkpoint: str, model: nn.Module = None, *, for_best_model: bool = False
+    ) -> None:
+        # A best-model load reads a canonical checkpoint into experts that may be re-placed.
+        with canonical_expert_placement(model or self._top_level_model()):
+            self._load_from_checkpoint_in_place(resume_from_checkpoint, model, for_best_model=for_best_model)
+
+    def _load_from_checkpoint_in_place(
+        self, resume_from_checkpoint: str, model: nn.Module | None, *, for_best_model: bool
     ) -> None:
         ctx = self._weights_load_context()
         if not load_resume_weights(ctx, resume_from_checkpoint, model, for_best_model=for_best_model):
@@ -191,6 +203,10 @@ class CheckpointingMixin:
     def _save_checkpoint(self, model, trial):
         """COLLECTIVE. Hold rotation, the Hub push and ``trainer_state.json`` until the resume adapter, sidecars and
         optimizer shards are written, so a preemption leaves this checkpoint passed over on resume."""
+        with canonical_expert_placement(self._top_level_model()):
+            self._save_checkpoint_in_place(model, trial)
+
+    def _save_checkpoint_in_place(self, model, trial) -> None:
         # The trainer state this save writes carries the input tokens of the steps since the last log.
         self._sum_input_tokens()
         checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
