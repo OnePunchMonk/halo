@@ -28,13 +28,13 @@ track: opt-gemma
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: [modal]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Balanced expert placement at runtime for Gemma 4 EP8, plus router, LM head and SM90 kernel fixes"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Halo gives EP rank r the experts [16r, 16r+16), so a trained router leaves one GPU with about 1.6x the mean load and every DeepEP combine waits for it. Halo now counts routing for two steps, fits a balanced placement, and moves experts with their weights, grads and AdamW state (halo/distributed/expert_parallel/moe_layer/placement.py); checkpoints and exports stay canonical. Also: a one-hot router scale read with a faster backward, an LM head over supervised rows only, SM90 sliding-window FlexAttention tiles, and AdamWBF16 multi-tensor launches on SM90."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep8 --point 8192x1"       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  gpus: 8           # GPUs it needs, 1 to 8, on one node
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 3     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,67 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 5831.7
+  value: 7278.5
+  conditions: 'reference row gemma4-26b-a4b-sft-ep8 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
+    launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.2481 (+24.81%):
+    the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 16k, batch 1 does not fit on the base and head; seq 16k, largest batch that fits (1) does not fit on the base and
+    head; seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base
+    and head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak
+    allocated GiB, base/head: seq 1k, batch 1 33.8/33.8; seq 1k, largest batch that fits (8) 102.2/100.6; seq 2k, batch 1
+    44.4/44.0; seq 2k, largest batch that fits (5) 125.7/124.4; seq 4k, batch 1 68.6/60.9; seq 4k, largest batch that fits
+    (2) 99.0/97.3; seq 8k, batch 1 99.1/97.1; seq 8k, largest batch that fits (1) 99.1/97.1; seq 16k, batch 1 -/-; seq 16k,
+    largest batch that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 111.3/115.9; seq 1k, largest batch that fits (8) 113.1/115.3; seq 2k,
+    batch 1 112.0/108.7; seq 2k, largest batch that fits (5) 114.9/116.5; seq 4k, batch 1 111.4/110.8; seq 4k, largest batch
+    that fits (2) 114.7/113.0; seq 8k, batch 1 118.2/114.5; seq 8k, largest batch that fits (1) 118.2/114.5; seq 16k, batch
+    1 -/-; seq 16k, largest batch that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median
+    seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 113.4/119.2; seq 1k, largest batch
+    that fits (8) 117.9/120.9; seq 2k, batch 1 114.4/112.3; seq 2k, largest batch that fits (5) 120.3/122.7; seq 4k, batch
+    1 114.6/114.8; seq 4k, largest batch that fits (2) 120.0/118.3; seq 8k, batch 1 124.5/119.8; seq 8k, largest batch that
+    fits (1) 124.5/119.8; seq 16k, batch 1 -/-; seq 16k, largest batch that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest
+    batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged:
+    seq 1k, batch 1 363.9 (363.0 to 364.8)/364.0; seq 1k, largest batch that fits (8) 527.9 (527.9 to 527.9)/527.9; seq 2k,
+    batch 1 621.7 (621.7 to 621.7)/345.8; seq 2k, largest batch that fits (5) 327.3 (327.3 to 327.3)/434.8; seq 4k, batch
+    1 404.7 (404.7 to 404.7)/656.5; seq 4k, largest batch that fits (2) 459.5 (456.9 to 461.7)/899.0; seq 8k, batch 1 677.6
+    (665.8 to 682.0)/2,043.5; seq 8k, largest batch that fits (1) 677.6 (665.8 to 682.0)/2,043.5; seq 16k, batch 1 - (- to
+    -)/-; seq 16k, largest batch that fits (1) - (- to -)/-; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits
+    (1) - (- to -)/-. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they
+    held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch
+    1 627/627, as the first base repeat; seq 1k, largest batch that fits (8) 627/627, as the first base repeat; seq 2k, batch
+    1 627/627, as the first base repeat; seq 2k, largest batch that fits (5) 627/627, as the first base repeat; seq 4k, batch
+    1 627/627, as the first base repeat; seq 4k, largest batch that fits (2) 627/627, as the first base repeat; seq 8k, batch
+    1 627/627, as the first base repeat; seq 8k, largest batch that fits (1) 627/627, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 2713.2
+    value: 3138.6
+  - label: seq 1k, largest batch that fits (8)
+    baseline: 7847.8
+    value: 8844.5
+  - label: seq 2k, batch 1
+    baseline: 4687.5
+    value: 5569.5
+  - label: seq 2k, largest batch that fits (5)
+    baseline: 8389.2
+    value: 9851.4
+  - label: seq 4k, batch 1
+    baseline: 6480.2
+    value: 7983.9
+  - label: seq 4k, largest batch that fits (2)
+    baseline: 7007.5
+    value: 9539.4
+  - label: seq 8k, batch 1
+    baseline: 6032.8
+    value: 9329.4
+  - label: seq 8k, largest batch that fits (1)
+    baseline: 6032.8
+    value: 9329.4
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -92,9 +141,9 @@ optimization:
   category: sft-step-time
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row gemma4-26b-a4b-sft-ep8 measures on UltraChat 200k; the comparison uses the row as written."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +169,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal: the final compare.py run on one 8x H200 node (about 3.5 hours), 1x H200 kernel tests and gradient-norm isolation runs."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -156,9 +205,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Cursor", model: "cursor-agent"}, {name: "Mistral", model: "mistral-large"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "Placement is fitted once, on the first two steps; a run resumed past step 2 keeps the canonical placement. Off under expert TP, expert LoRA, frozen expert banks and PP; on by default for Gemma 4 only (HALO_EP_REBALANCE=0 turns it off). 16k and 32k do not fit on 8x H200 on either side. The step-1 gradient norm differs from the base at 2k and above (printed, not judged); losses and every kit check match."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
