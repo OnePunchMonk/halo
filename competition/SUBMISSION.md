@@ -6,7 +6,7 @@
 - Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 - Category (optimization tracks): tokenization
 - Reference row (optimization tracks): nemotron-3.5-lightning-tokenization-cpu16
-- Best-use tracks: none
+- Best-use tracks: lovable (demo: https://halo-tokenization-opt-nemotron.lovable.app/)
 - Team lead: @OnePunchMonk
 - Branch of the public fork that holds the final code: opt-nemotron
 
