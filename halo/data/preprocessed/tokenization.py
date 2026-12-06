@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-from datasets import Dataset, Features
+from datasets import Dataset, Features, Sequence, Value
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -21,9 +21,21 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_dataset_operation,
+    coordinated_filter,
+    coordinated_map,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
+from halo.data.pipeline.text_encode_pool import build_text_encode_operation
+from halo.data.pipeline.text_rows import (
+    build_chat_row_processor,
+    build_text_row_processor,
+    fast_text_encoder,
+    text_render_kwargs,
+)
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -59,6 +71,9 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
+
+# The types the Arrow writer gives these columns unasked; declared so a batch that kept no row is typed too.
+_TEXT_OUTPUT_FEATURES = Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int8"))})
 
 
 def _completion_only_labels(
@@ -231,6 +246,25 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    # The gigatoken backend encodes in its own engine; only the HF backend has the Rust encoder this path calls.
+    fast = fast_text_encoder(tokenizer) if config.mode == "text" and config.tokenizer_backend == "hf" else None
+    if fast is not None:
+        tokenized = _tokenize_text_batched(dataset, tokenizer, *fast, config, split_name)
+    else:
+        tokenized = _tokenize_rows(dataset, tokenizer, config, split_name, eos_token_ids)
+    tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
+    _reject_fully_masked_labels(tokenized, split_name)
+    return tokenized
+
+
+def _tokenize_rows(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str,
+    eos_token_ids: frozenset[int] | None,
+) -> Dataset:
+    """The per-row map, then the filter dropping the rows it rejected."""
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),
@@ -250,8 +284,66 @@ def tokenize_dataset(
         ),
         context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
     )
-    tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
-    _reject_fully_masked_labels(tokenized, split_name)
+    return tokenized
+
+
+def _tokenize_text_batched(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    encoder: Any,
+    encoder_sha256: str,
+    config: PreprocessingConfig,
+    split_name: str,
+) -> Dataset:
+    """Text mode over a fast tokenizer: Halo's own pool encodes in Rust and leaves rejected rows out, in place of the
+    per-row map and the filter after it. Same rows and ids; the same refusals when every row is rejected or the text
+    column is missing."""
+    original_len = len(dataset)
+    if original_len and config.text_field not in dataset.column_names:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during tokenization ({original_len} → 0): it has "
+            f"no '{config.text_field}' column ({dataset.column_names}). Check text_field against the source."
+        )
+    eos_id = tokenizer.eos_token_id if config.append_eos else None
+    truncate = not config.pack_sequences
+    operation_name = f"tokenizing {split_name}"
+    cache_file_name = map_cache_file_name(
+        "map",
+        build_text_encode_operation,
+        dataset,
+        operation_name,
+        {"features": _TEXT_OUTPUT_FEATURES},
+        # The encoder's serialized state stands in for the Rust object, which the key cannot fingerprint.
+        cache_key_extras={
+            "text_encoder_sha256": encoder_sha256,
+            "eos_id": eos_id,
+            "max_length": config.max_length,
+            "text_field": config.text_field,
+            "truncate": truncate,
+        },
+    )
+    tokenized = coordinated_dataset_operation(
+        build_text_encode_operation(
+            dataset,
+            encoder,
+            _TEXT_OUTPUT_FEATURES,
+            eos_id=eos_id,
+            max_length=config.max_length,
+            text_field=config.text_field,
+            truncate=truncate,
+        ),
+        dataset=dataset,
+        operation_name=operation_name,
+        num_proc=resolve_map_num_proc(config.num_proc),
+        cache_file_name=cache_file_name,
+    )
+    if original_len > 0 and len(tokenized) == 0:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during tokenization ({original_len} → 0). "
+            f"The usual cause is a wrong field name (check conversation_field / text_field), not "
+            f"max_length={config.max_length}. Inspect one raw example against the config."
+        )
+    report_rejected_rows(original_len, len(tokenized), f"tokenization of '{split_name}' (empty text)")
     return tokenized
 
 

@@ -1,9 +1,11 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import hashlib
 from collections.abc import Callable
 from typing import Any
 
+from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -180,3 +182,20 @@ def build_text_row_processor(
         return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
     return process_row
+
+
+def fast_text_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Any, str] | None:
+    """A Rust encoder with padding and truncation off, which encodes a text with ``add_special_tokens=False`` to the ids
+    ``tokenizer(text, add_special_tokens=False, truncation=False)`` gives, and the sha256 of its state; None for a
+    slow tokenizer. The tokenizer's own backend when both are already off, else a copy, so the tokenizer is untouched."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if not isinstance(backend, Tokenizer):
+        return None
+    serialized = backend.to_str()
+    encoder = backend
+    if backend.padding is not None or backend.truncation is not None:
+        encoder = Tokenizer.from_str(serialized)
+        encoder.no_padding()
+        encoder.no_truncation()
+    # Keys the map's cache, which cannot fingerprint a Rust encoder.
+    return encoder, hashlib.sha256(serialized.encode()).hexdigest()
