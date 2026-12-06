@@ -18,21 +18,31 @@ read every row back into Python for the rejected-row filter. A fast tokenizer no
 (`halo/data/pipeline/text_encode_pool.py`): forked workers each take a contiguous range of equal text bytes, 16
 ranges per worker, call the Rust `encode_batch_fast` once per range, leave empty and non-string rows out, and
 return Arrow list columns that the parent writes in order to one cache file. Ids, rows and order are the row
-map's, so the batch digest does not change. Slow tokenizers, the gigatoken backend, chat and vision data keep the
-row map.
+map's, so the batch digest does not change. Slow tokenizers, the gigatoken backend, chat and vision data keep the row map.
+
+Where gigatoken is installed (it is in Halo's image) and gives the tokenizer's exact ids on Halo's equivalence probes,
+every added token and the split's first 32 rows, the pool is skipped: one threaded gigatoken `encode_batch` call
+encodes the whole split (`halo/data/pipeline/text_bulk_encode.py`), and numpy truncates, appends EOS and drops empty
+rows on the flat ids before the same Arrow columns are written. Any tokenizer gigatoken cannot load or match stays on
+the pool.
 
 ![Before and after](figures/tokenize.png)
 
 ## Result
 
 `compare.py run` on HF Jobs `cpu-performance` (32 vCPU, the row pins 16), base `db5cca3f` against head
-`c72d780a`, 3 interleaved repeats per side. The whole sample goes from 3,813,742.2 to 7,054,214.6 text-tokens/s,
-a gain of 1.850 (+85.0%), outside noise. Every repeat passes inputs, batch_digests, cold_launches and
-whole_launch; launch to exit drops from 43.6 s to 30.6 s.
+`593212c0`, 3 interleaved repeats per side. The whole sample goes from 3,837,925.9 to 19,623,595.6 text-tokens/s,
+a gain of 5.113 (+411.3%), outside noise. Every repeat passes inputs, batch_digests, cold_launches and
+whole_launch; launch to exit drops from 43.7 s to 21.8 s.
 
 | Point | Base text-tokens/s | Head text-tokens/s | Speedup |
 |---|---|---|---|
-| whole sample | 3,813,742.2 | 7,054,214.6 | 1.850 |
+| whole sample | 3,837,925.9 | 19,623,595.6 | 5.113 |
+
+| Step | Text-tokens/s | vs base |
+|---|---|---|
+| Own fork pool (earlier submission, official run) | 7,054,214.6 | 1.850 |
+| gigatoken bulk encode (this submission, official run) | 19,623,595.6 | 5.113 |
 
 ## How to reproduce
 
@@ -44,13 +54,16 @@ CPU only, 16 pinned CPUs, no GPU. About 2 minutes from an empty scratch root and
 
 ## What it builds on
 
-Nothing beyond Halo and the `tokenizers` library it already uses.
+Halo, the `tokenizers` library it already uses, and gigatoken 0.9.0 with awkward, both already in Halo's image
+(`public.ecr.aws/whitecircle/halo:hopper-1.3.0`). Nothing new is installed.
 
 ## Limits
 
-Only text mode with a fast (Rust) HF tokenizer takes the new path. About 94% of worker time is now the Rust
-encoder, so further gains would have to come from inside the tokenizer. Measured on HF Jobs CPUs, not on the
-judges' machine.
+Only text mode with a fast (Rust) HF tokenizer takes the new paths. The switch to gigatoken under
+`tokenizer_backend: hf` is gated by probes, not a full-corpus comparison: on this row the ids matched on all 100,000
+rows (batch digest unchanged), but on another tokenizer a mismatch outside the probes would not be caught. What is
+left of the 21.8 s launch is mostly process start, imports, tokenizer and data load, not encoding. Measured on HF
+Jobs CPUs, not on the judges' machine.
 
 ## Acknowledgment
 
