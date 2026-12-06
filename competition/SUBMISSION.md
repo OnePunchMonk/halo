@@ -6,7 +6,7 @@
 - Model: google/gemma-4-26B-A4B-it
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): gemma4-26b-a4b-sft-ep8
-- Best-use tracks: modal
+- Best-use tracks: modal, lovable
 - Team lead: @OnePunchMonk
 - Branch of the public fork that holds the final code: opt-gemma
 
