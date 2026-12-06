@@ -3,6 +3,7 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -15,6 +16,9 @@ except ImportError:
     gigatoken = None
 
 logger = logging.getLogger(__name__)
+
+# Keys a bake's cache, since another gigatoken release may encode differently.
+GIGATOKEN_VERSION = importlib.metadata.version("gigatoken") if gigatoken is not None else None
 
 TokenizerBackend = Literal["hf", "gigatoken"]
 TOKENIZER_BACKENDS: tuple[str, ...] = get_args(TokenizerBackend)
@@ -115,6 +119,29 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
                         f"{expected[:10]}... != {actual[:10]}... "
                         f"This tokenizer is not gigatoken-compatible; use tokenizer_backend='hf'."
                     )
+
+
+def resolve_gigatoken_bulk_encoder(tokenizer: PreTrainedTokenizer, samples: list[str]) -> Any | None:
+    """A ``gigatoken.Tokenizer`` whose ``encode_batch`` gives ``tokenizer``'s ids without special tokens on every
+    equivalence probe and on ``samples`` (texts of the data it will encode), or None when gigatoken is not installed,
+    cannot load the tokenizer or differs on one, so the caller keeps the HF encoder."""
+    if gigatoken is None:
+        return None
+    try:
+        encoder = gigatoken.Tokenizer(tokenizer)
+    except Exception as exc:  # gigatoken refuses a tokenizer it cannot rebuild; the HF encoder still serves it
+        logger.info("gigatoken cannot load %s (%s); encoding with the HF tokenizer.", tokenizer.name_or_path, exc)
+        return None
+    # Every added token, special or not, between words: where an encoder that splits them differently would show it.
+    added = [token.content for token in tokenizer.added_tokens_decoder.values()]
+    probes = [*_equivalence_probes(tokenizer), " text between ".join(added), *samples]
+    expected = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in probes]
+    actual = encoder.encode_batch(probes, parallel=False).to_list()
+    if expected != actual:
+        logger.warning("gigatoken differs from %s on a probe; encoding with the HF tokenizer.", tokenizer.name_or_path)
+        return None
+    logger.info("Encoding text with gigatoken (ids matched %s on %d probes).", tokenizer.name_or_path, len(probes))
+    return encoder
 
 
 def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> PreTrainedTokenizer:

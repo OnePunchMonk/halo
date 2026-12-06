@@ -29,6 +29,7 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
+from halo.data.pipeline.text_bulk_encode import build_bulk_text_encode_operation
 from halo.data.pipeline.text_encode_pool import build_text_encode_operation
 from halo.data.pipeline.text_rows import (
     build_chat_row_processor,
@@ -48,7 +49,12 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    GIGATOKEN_VERSION,
+    install_processor_backend,
+    resolve_gigatoken_bulk_encoder,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
@@ -74,6 +80,8 @@ _LABEL_PROBE_ROWS = 64
 
 # The types the Arrow writer gives these columns unasked; declared so a batch that kept no row is typed too.
 _TEXT_OUTPUT_FEATURES = Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int8"))})
+# Leading rows of a split checked under gigatoken beside the fixed probes, so a gate it passes saw this data too.
+_BULK_ENCODER_SAMPLES = 32
 
 
 def _completion_only_labels(
@@ -295,9 +303,10 @@ def _tokenize_text_batched(
     config: PreprocessingConfig,
     split_name: str,
 ) -> Dataset:
-    """Text mode over a fast tokenizer: Halo's own pool encodes in Rust and leaves rejected rows out, in place of the
-    per-row map and the filter after it. Same rows and ids; the same refusals when every row is rejected or the text
-    column is missing."""
+    """Text mode over a fast tokenizer: gigatoken's threaded encoder when it is installed and matches the tokenizer on
+    every probe, else Halo's own pool over the Rust encoder, leaving rejected rows out in place of the per-row map and
+    the filter after it. Same rows and ids; the same refusals when every row is rejected or the text column is
+    missing."""
     original_len = len(dataset)
     if original_len and config.text_field not in dataset.column_names:
         raise ValueError(
@@ -307,15 +316,24 @@ def _tokenize_text_batched(
     eos_id = tokenizer.eos_token_id if config.append_eos else None
     truncate = not config.pack_sequences
     operation_name = f"tokenizing {split_name}"
+    samples = (
+        dataset.select(range(min(len(dataset), _BULK_ENCODER_SAMPLES)))[config.text_field] if original_len else []
+    )
+    bulk_encoder = resolve_gigatoken_bulk_encoder(
+        tokenizer, [text for text in samples if isinstance(text, str) and text]
+    )
+    build_operation = build_text_encode_operation if bulk_encoder is None else build_bulk_text_encode_operation
+    encoder = encoder if bulk_encoder is None else bulk_encoder
     cache_file_name = map_cache_file_name(
         "map",
-        build_text_encode_operation,
+        build_operation,
         dataset,
         operation_name,
         {"features": _TEXT_OUTPUT_FEATURES},
         # The encoder's serialized state stands in for the Rust object, which the key cannot fingerprint.
         cache_key_extras={
             "text_encoder_sha256": encoder_sha256,
+            "bulk_encoder": None if bulk_encoder is None else f"gigatoken-{GIGATOKEN_VERSION}",
             "eos_id": eos_id,
             "max_length": config.max_length,
             "text_field": config.text_field,
@@ -323,7 +341,7 @@ def _tokenize_text_batched(
         },
     )
     tokenized = coordinated_dataset_operation(
-        build_text_encode_operation(
+        build_operation(
             dataset,
             encoder,
             _TEXT_OUTPUT_FEATURES,

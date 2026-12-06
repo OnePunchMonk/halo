@@ -1,0 +1,121 @@
+"""Raw-text encoding in one gigatoken call: the encoder threads the whole split in Rust and returns flat ids with row
+offsets, which numpy truncates, extends with EOS and cuts into Arrow list columns written in row order. The same
+rows and ids as the per-row map, without a Python list per row."""
+
+import os
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+from datasets import Dataset, Features
+from datasets.arrow_writer import ArrowWriter
+
+try:
+    import awkward
+except ImportError:
+    awkward = None
+
+# Rows per written batch: bounds the index arrays numpy builds for one batch.
+_ROWS_PER_BATCH = 4096
+
+
+def _kept_texts(column: pa.ChunkedArray) -> list[str]:
+    """The non-empty strings of ``column`` in row order: what the per-row map does not reject."""
+    if pa.types.is_dictionary(column.type):
+        column = column.cast(column.type.value_type)
+    if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+        return []
+    kept = pc.and_(pc.is_valid(column), pc.greater(pc.binary_length(column), 0))
+    return pc.filter(column, pc.fill_null(kept, False)).to_pylist()
+
+
+def _row_batches(
+    offsets: np.ndarray, flat: np.ndarray, *, eos_id: int | None, cap: int, truncate: bool
+) -> Iterator[pa.RecordBatch]:
+    """``input_ids`` and ``attention_mask`` batches of the encoded rows, each truncated to ``cap`` when ``truncate``,
+    then given ``eos_id``; a row left with no ids is dropped, as the per-row map drops it."""
+    extra = 0 if eos_id is None else 1
+    rows = len(offsets) - 1
+    for first in range(0, rows, _ROWS_PER_BATCH):
+        last = min(first + _ROWS_PER_BATCH, rows)
+        starts = offsets[first:last]
+        ends = offsets[first + 1 : last + 1]
+        lengths = ends - starts
+        # As ``ids[:cap]`` slices, a negative cap included.
+        keep = (np.minimum(lengths, cap) if cap >= 0 else np.maximum(lengths + cap, 0)) if truncate else lengths
+        kept = keep + extra > 0
+        starts, keep = starts[kept], keep[kept]
+        row_offsets = np.zeros(len(keep) + 1, dtype=np.int64)
+        np.cumsum(keep + extra, out=row_offsets[1:])
+        if row_offsets[-1] > np.iinfo(np.int32).max:
+            raise ValueError(
+                f"Rows {first}-{first + len(lengths)} hold {int(row_offsets[-1])} token ids, past the int32 offsets of "
+                f"an Arrow list column. Lower _ROWS_PER_BATCH so each batch holds fewer."
+            )
+        ids = np.empty(int(row_offsets[-1]), dtype=np.int32)
+        # Each kept id moves by its row's shift: the row's output start minus its source start.
+        source_starts = np.repeat(starts, keep)
+        within_row = np.arange(len(source_starts)) - np.repeat(np.cumsum(keep) - keep, keep)
+        ids[np.repeat(row_offsets[:-1], keep) + within_row] = flat[source_starts + within_row]
+        if eos_id is not None:
+            ids[row_offsets[1:] - 1] = eos_id
+        list_offsets = pa.array(row_offsets.astype(np.int32))
+        yield pa.record_batch(
+            {
+                "input_ids": pa.ListArray.from_arrays(list_offsets, pa.array(ids)),
+                "attention_mask": pa.ListArray.from_arrays(list_offsets, pa.array(np.ones(len(ids), dtype=np.int8))),
+            }
+        )
+
+
+def _write_batches(batches: Iterator[pa.RecordBatch], features: Features, cache_file_name: str) -> None:
+    """Every batch in order into one Arrow file, written to a temporary name first so no reader sees half of it."""
+    partial = f"{cache_file_name}.partial-{os.getpid()}"
+    writer = ArrowWriter(features=features, path=partial)
+    try:
+        for batch in batches:
+            writer.write_table(pa.Table.from_batches([batch]))
+        writer.finalize()
+    except BaseException:
+        writer.close()
+        os.remove(partial)
+        raise
+    writer.close()
+    os.replace(partial, cache_file_name)
+
+
+def build_bulk_text_encode_operation(
+    dataset: Dataset,
+    encoder: Any,
+    features: Features,
+    *,
+    eos_id: int | None,
+    max_length: int,
+    text_field: str,
+    truncate: bool,
+) -> Callable[..., Dataset]:
+    """The work :func:`coordinated_dataset_operation` runs: encode every row of ``dataset`` with gigatoken's
+    ``encode_batch`` into ``cache_file_name``, or load that file when an earlier rank or run wrote it. ``eos_id`` None
+    appends none. A row with non-string or empty text, or no ids, is left out, as the per-row map leaves it."""
+    cap = max_length - 1 if eos_id is not None else max_length
+
+    def run(*, num_proc: int | None, load_from_cache_file: bool, cache_file_name: str) -> Dataset:
+        if load_from_cache_file and os.path.exists(cache_file_name):
+            return Dataset.from_file(cache_file_name)
+        texts = (
+            _kept_texts(dataset.select_columns(text_field).with_format("arrow")[:][text_field]) if len(dataset) else []
+        )
+        encoded = awkward.to_packed(encoder.encode_batch(texts, parallel=bool(num_proc and num_proc > 1)))
+        layout = awkward.to_layout(encoded)
+        offsets = np.asarray(layout.offsets.data, dtype=np.int64)
+        flat = np.asarray(layout.content.data)
+        if flat.size and int(flat.max()) > np.iinfo(np.int32).max:
+            raise ValueError(f"gigatoken returned id {int(flat.max())}, past the int32 input_ids column.")
+        _write_batches(
+            _row_batches(offsets, flat, eos_id=eos_id, cap=cap, truncate=truncate), features, cache_file_name
+        )
+        return Dataset.from_file(cache_file_name)
+
+    return run
