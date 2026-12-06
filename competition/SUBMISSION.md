@@ -1,45 +1,57 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-nemotron
+- Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+- Category (optimization tracks): tokenization
+- Reference row (optimization tracks): nemotron-3.5-lightning-tokenization-cpu16
+- Best-use tracks: none
+- Team lead: @OnePunchMonk
+- Branch of the public fork that holds the final code: opt-nemotron
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+In text mode under the `hf` backend, Halo tokenized each row with its own tokenizer call inside `datasets.map`,
+which also computes character offsets nobody reads, wrote a shard per worker, concatenated the shards and then
+read every row back into Python for the rejected-row filter. A fast tokenizer now encodes in a pool of its own
+(`halo/data/pipeline/text_encode_pool.py`): forked workers each take a contiguous range of equal text bytes, 16
+ranges per worker, call the Rust `encode_batch_fast` once per range, leave empty and non-string rows out, and
+return Arrow list columns that the parent writes in order to one cache file. Ids, rows and order are the row
+map's, so the batch digest does not change. Slow tokenizers, the gigatoken backend, chat and vision data keep the
+row map.
+
+![Before and after](figures/tokenize.png)
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+`compare.py run` on HF Jobs `cpu-performance` (32 vCPU, the row pins 16), base `db5cca3f` against head
+`c72d780a`, 3 interleaved repeats per side. The whole sample goes from 3,813,742.2 to 7,054,214.6 text-tokens/s,
+a gain of 1.850 (+85.0%), outside noise. Every repeat passes inputs, batch_digests, cold_launches and
+whole_launch; launch to exit drops from 43.6 s to 30.6 s.
+
+| Point | Base text-tokens/s | Head text-tokens/s | Speedup |
+|---|---|---|---|
+| whole sample | 3,813,742.2 | 7,054,214.6 | 1.850 |
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-tokenization-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+CPU only, 16 pinned CPUs, no GPU. About 2 minutes from an empty scratch root and HF cache.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing beyond Halo and the `tokenizers` library it already uses.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Only text mode with a fast (Rust) HF tokenizer takes the new path. About 94% of worker time is now the Rust
+encoder, so further gains would have to come from inside the tokenizer. Measured on HF Jobs CPUs, not on the
+judges' machine.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @OnePunchMonk, 2026-12-04
