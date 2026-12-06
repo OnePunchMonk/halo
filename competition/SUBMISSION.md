@@ -23,8 +23,8 @@ map's, so the batch digest does not change. Slow tokenizers, the gigatoken backe
 Where gigatoken is installed (it is in Halo's image) and gives the tokenizer's exact ids on Halo's equivalence probes,
 every added token and the split's first 32 rows, the pool is skipped: one threaded gigatoken `encode_batch` call
 encodes the whole split (`halo/data/pipeline/text_bulk_encode.py`), and numpy truncates, appends EOS and drops empty
-rows on the flat ids before the same Arrow columns are written. Any tokenizer gigatoken cannot load or match stays on
-the pool.
+rows on the flat ids before the same Arrow columns are written. If gigatoken cannot load the tokenizer or differs from it on those
+checks, the pool runs.
 
 ![Before and after](figures/tokenize.png)
 
@@ -59,11 +59,19 @@ Halo, the `tokenizers` library it already uses, and gigatoken 0.9.0 with awkward
 
 ## Limits
 
-Only text mode with a fast (Rust) HF tokenizer takes the new paths. The switch to gigatoken under
-`tokenizer_backend: hf` is gated by probes, not a full-corpus comparison: on this row the ids matched on all 100,000
-rows (batch digest unchanged), but on another tokenizer a mismatch outside the probes would not be caught. What is
-left of the 21.8 s launch is mostly process start, imports, tokenizer and data load, not encoding. Measured on HF
-Jobs CPUs, not on the judges' machine.
+Only text mode with a fast (Rust) HF tokenizer takes the new paths.
+
+The code does not compare gigatoken with the HF tokenizer on every row. Before switching, it compares them on
+Halo's fixed probe texts, a text holding every added token, and the split's first 32 rows; the remaining rows are
+encoded by gigatoken alone. So a config that asks for `tokenizer_backend: hf` gets gigatoken's ids instead (logged at info level), and if
+gigatoken differed on a row past those checks, Halo would not notice and would bake different ids.
+
+For this row only, every row was checked, by the judge rather than by the code: `compare.py` compares the batch
+digest of all 100,000 rows against base on every launch, and it matched on all of them. That says nothing about
+other tokenizers or data.
+
+What is left of the 21.8 s launch is mostly process start, imports, tokenizer and data load, not encoding. Measured
+on HF Jobs CPUs, not on the judges' machine.
 
 ## Acknowledgment
 
