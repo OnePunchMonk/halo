@@ -36,6 +36,7 @@ from halo.data.pipeline.text_rows import (
     build_chat_row_processor,
     build_text_row_processor,
     fast_text_encoder,
+    is_fast_text_tokenizer,
     text_render_kwargs,
 )
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -256,9 +257,8 @@ def tokenize_dataset(
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     # The gigatoken backend encodes in its own engine; only the HF backend has the Rust encoder this path calls.
-    fast = fast_text_encoder(tokenizer) if config.mode == "text" and config.tokenizer_backend == "hf" else None
-    if fast is not None:
-        tokenized = _tokenize_text_batched(dataset, tokenizer, *fast, config, split_name)
+    if config.mode == "text" and config.tokenizer_backend == "hf" and is_fast_text_tokenizer(tokenizer):
+        tokenized = _tokenize_text_batched(dataset, tokenizer, config, split_name)
     else:
         tokenized = _tokenize_rows(dataset, tokenizer, config, split_name, eos_token_ids)
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
@@ -299,8 +299,6 @@ def _tokenize_rows(
 def _tokenize_text_batched(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
-    encoder: Any,
-    encoder_sha256: str,
     config: PreprocessingConfig,
     split_name: str,
 ) -> Dataset:
@@ -331,7 +329,14 @@ def _tokenize_text_batched(
     else:
         bulk_encoder = resolve_gigatoken_bulk_encoder(tokenizer, sample_texts)
     build_operation = build_text_encode_operation if bulk_encoder is None else build_bulk_text_encode_operation
-    encoder = encoder if bulk_encoder is None else bulk_encoder
+    if bulk_encoder is None or is_caching_enabled():
+        fast = fast_text_encoder(tokenizer)
+        assert fast is not None
+        hf_encoder, encoder_sha256 = fast
+        encoder = hf_encoder if bulk_encoder is None else bulk_encoder
+    else:
+        encoder = bulk_encoder
+        encoder_sha256 = f"gigatoken-{GIGATOKEN_VERSION}"
     cache_file_name = map_cache_file_name(
         "map",
         build_operation,

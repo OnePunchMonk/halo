@@ -184,6 +184,11 @@ def build_text_row_processor(
     return process_row
 
 
+def is_fast_text_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
+    """True when ``tokenizer`` carries a Rust ``tokenizers.Tokenizer`` backend."""
+    return isinstance(getattr(tokenizer, "backend_tokenizer", None), Tokenizer)
+
+
 def fast_text_encoder(tokenizer: PreTrainedTokenizer) -> tuple[Any, str] | None:
     """A Rust encoder with padding and truncation off, which encodes a text with ``add_special_tokens=False`` to the ids
     ``tokenizer(text, add_special_tokens=False, truncation=False)`` gives, and the sha256 of its state; None for a

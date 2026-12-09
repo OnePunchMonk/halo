@@ -5,6 +5,7 @@ rows and ids as the per-row map, without a Python list per row."""
 import hashlib
 import os
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -32,62 +33,109 @@ def _kept_texts(column: pa.ChunkedArray) -> list[str]:
     return pc.filter(column, pc.fill_null(kept, False)).to_pylist()
 
 
+def _build_row_batch(
+    offsets: np.ndarray,
+    flat: np.ndarray,
+    first: int,
+    last: int,
+    *,
+    eos_id: int | None,
+    cap: int,
+    truncate: bool,
+    ones_buf: np.ndarray | None = None,
+) -> tuple[pa.RecordBatch, np.ndarray]:
+    """Build one Arrow RecordBatch for rows ``[first, last)``."""
+    extra = 0 if eos_id is None else 1
+    starts = offsets[first:last]
+    ends = offsets[first + 1 : last + 1]
+    lengths = ends - starts
+    # As ``ids[:cap]`` slices, a negative cap included.
+    keep = (np.minimum(lengths, cap) if cap >= 0 else np.maximum(lengths + cap, 0)) if truncate else lengths
+    kept = keep + extra > 0
+    starts, keep = starts[kept], keep[kept]
+    row_offsets = np.zeros(len(keep) + 1, dtype=np.int64)
+    np.cumsum(keep + extra, out=row_offsets[1:])
+    if row_offsets[-1] > np.iinfo(np.int32).max:
+        raise ValueError(
+            f"Rows {first}-{first + len(lengths)} hold {int(row_offsets[-1])} token ids, past the int32 offsets of "
+            f"an Arrow list column. Lower _ROWS_PER_BATCH so each batch holds fewer."
+        )
+    if not truncate and bool(kept.all()):
+        # Every row kept and untruncated: the batch is one contiguous slice of ``flat``.
+        seg = flat[int(offsets[first]) : int(offsets[last])]
+        if eos_id is None:
+            ids = np.ascontiguousarray(seg, dtype=np.int32)
+        else:
+            ids = np.empty(int(row_offsets[-1]), dtype=np.int32)
+            is_eos = np.zeros(len(ids), dtype=bool)
+            is_eos[row_offsets[1:] - 1] = True
+            ids[is_eos] = eos_id
+            ids[~is_eos] = seg
+    else:
+        ids = np.empty(int(row_offsets[-1]), dtype=np.int32)
+        # Each kept id moves by its row's shift: the row's output start minus its source start.
+        starts32 = starts.astype(np.int32)
+        keep32 = keep.astype(np.int32)
+        row_offsets32 = row_offsets.astype(np.int32)
+        source_starts = np.repeat(starts32, keep32)
+        within_row = np.arange(len(source_starts), dtype=np.int32) - np.repeat(
+            np.cumsum(keep32) - keep32, keep32
+        )
+        ids[np.repeat(row_offsets32[:-1], keep32) + within_row] = flat[source_starts + within_row]
+        if eos_id is not None:
+            ids[row_offsets32[1:] - 1] = eos_id
+    if ones_buf is None or len(ones_buf) < len(ids):
+        ones_buf = np.ones(len(ids), dtype=np.int8)
+    list_offsets = pa.array(row_offsets.astype(np.int32))
+    batch = pa.record_batch(
+        {
+            "input_ids": pa.ListArray.from_arrays(list_offsets, pa.array(ids)),
+            "attention_mask": pa.ListArray.from_arrays(list_offsets, pa.array(ones_buf[: len(ids)])),
+        }
+    )
+    return batch, ones_buf
+
+
 def _row_batches(
     offsets: np.ndarray, flat: np.ndarray, *, eos_id: int | None, cap: int, truncate: bool
 ) -> Iterator[pa.RecordBatch]:
     """``input_ids`` and ``attention_mask`` batches of the encoded rows, each truncated to ``cap`` when ``truncate``,
     then given ``eos_id``; a row left with no ids is dropped, as the per-row map drops it."""
-    extra = 0 if eos_id is None else 1
     rows = len(offsets) - 1
     ones_buf: np.ndarray | None = None
     for first in range(0, rows, _ROWS_PER_BATCH):
         last = min(first + _ROWS_PER_BATCH, rows)
-        starts = offsets[first:last]
-        ends = offsets[first + 1 : last + 1]
-        lengths = ends - starts
-        # As ``ids[:cap]`` slices, a negative cap included.
-        keep = (np.minimum(lengths, cap) if cap >= 0 else np.maximum(lengths + cap, 0)) if truncate else lengths
-        kept = keep + extra > 0
-        starts, keep = starts[kept], keep[kept]
-        row_offsets = np.zeros(len(keep) + 1, dtype=np.int64)
-        np.cumsum(keep + extra, out=row_offsets[1:])
-        if row_offsets[-1] > np.iinfo(np.int32).max:
-            raise ValueError(
-                f"Rows {first}-{first + len(lengths)} hold {int(row_offsets[-1])} token ids, past the int32 offsets of "
-                f"an Arrow list column. Lower _ROWS_PER_BATCH so each batch holds fewer."
+        batch, ones_buf = _build_row_batch(
+            offsets, flat, first, last, eos_id=eos_id, cap=cap, truncate=truncate, ones_buf=ones_buf
+        )
+        yield batch
+
+
+def _build_all_row_batches(
+    offsets: np.ndarray,
+    flat: np.ndarray,
+    *,
+    eos_id: int | None,
+    cap: int,
+    truncate: bool,
+    workers: int,
+) -> list[pa.RecordBatch]:
+    """Build all RecordBatches in row order, using threads when multiple batches and workers are available."""
+    rows = len(offsets) - 1
+    ranges = [(first, min(first + _ROWS_PER_BATCH, rows)) for first in range(0, rows, _ROWS_PER_BATCH)]
+    if workers <= 1 or len(ranges) <= 1:
+        return list(_row_batches(offsets, flat, eos_id=eos_id, cap=cap, truncate=truncate))
+    extra = 0 if eos_id is None else 1
+    max_tokens = max(int(offsets[last] - offsets[first]) + (last - first) * extra for first, last in ranges)
+    shared_ones = np.ones(max_tokens, dtype=np.int8)
+    with ThreadPoolExecutor(max_workers=min(8, workers, len(ranges))) as pool:
+        return list(
+            pool.map(
+                lambda r: _build_row_batch(
+                    offsets, flat, r[0], r[1], eos_id=eos_id, cap=cap, truncate=truncate, ones_buf=shared_ones
+                )[0],
+                ranges,
             )
-        if not truncate and bool(kept.all()):
-            # Every row kept and untruncated: the batch is one contiguous slice of ``flat``.
-            seg = flat[int(offsets[first]) : int(offsets[last])]
-            if eos_id is None:
-                ids = np.ascontiguousarray(seg, dtype=np.int32)
-            else:
-                ids = np.empty(int(row_offsets[-1]), dtype=np.int32)
-                is_eos = np.zeros(len(ids), dtype=bool)
-                is_eos[row_offsets[1:] - 1] = True
-                ids[is_eos] = eos_id
-                ids[~is_eos] = seg
-        else:
-            ids = np.empty(int(row_offsets[-1]), dtype=np.int32)
-            # Each kept id moves by its row's shift: the row's output start minus its source start.
-            starts32 = starts.astype(np.int32)
-            keep32 = keep.astype(np.int32)
-            row_offsets32 = row_offsets.astype(np.int32)
-            source_starts = np.repeat(starts32, keep32)
-            within_row = np.arange(len(source_starts), dtype=np.int32) - np.repeat(
-                np.cumsum(keep32) - keep32, keep32
-            )
-            ids[np.repeat(row_offsets32[:-1], keep32) + within_row] = flat[source_starts + within_row]
-            if eos_id is not None:
-                ids[row_offsets32[1:] - 1] = eos_id
-        if ones_buf is None or len(ones_buf) < len(ids):
-            ones_buf = np.ones(len(ids), dtype=np.int8)
-        list_offsets = pa.array(row_offsets.astype(np.int32))
-        yield pa.record_batch(
-            {
-                "input_ids": pa.ListArray.from_arrays(list_offsets, pa.array(ids)),
-                "attention_mask": pa.ListArray.from_arrays(list_offsets, pa.array(ones_buf[: len(ids)])),
-            }
         )
 
 
@@ -142,7 +190,9 @@ def build_bulk_text_encode_operation(
         flat = np.asarray(layout.content.data)
         if flat.size and flat.dtype != np.int32 and int(flat.max()) > np.iinfo(np.int32).max:
             raise ValueError(f"gigatoken returned id {int(flat.max())}, past the int32 input_ids column.")
-        batches = list(_row_batches(offsets, flat, eos_id=eos_id, cap=cap, truncate=truncate))
+        batches = _build_all_row_batches(
+            offsets, flat, eos_id=eos_id, cap=cap, truncate=truncate, workers=num_proc or 1
+        )
         if not is_caching_enabled():
             fingerprint = hashlib.md5(cache_file_name.encode()).hexdigest()
             return Dataset(pa.Table.from_batches(batches, schema=features.arrow_schema), fingerprint=fingerprint)
