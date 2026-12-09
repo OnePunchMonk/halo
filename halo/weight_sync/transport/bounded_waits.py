@@ -35,6 +35,7 @@ def bounded_event_sync(event: torch.cuda.Event, timeout_s: float, what: str, *, 
     """Wait for a recorded ``event``; when ``timeout_s`` passes or the wait fails, ``abort`` the transport (a
     kernel spinning on a dead peer hangs every later device sync) and raise."""
     deadline = time.monotonic() + timeout_s
+    sleep_s = 0.00005
     with _aborting_on_failure(abort):
         while not event.query():
             if time.monotonic() > deadline:
@@ -42,8 +43,9 @@ def bounded_event_sync(event: torch.cuda.Event, timeout_s: float, what: str, *, 
                     f"NCCL weight-sync {what} did not complete within {timeout_s:.0f}s — the peer "
                     f"never joined the collective. {PEER_ABSENCE_CAUSES}"
                 )
-            # 1 ms, as the poll is on the per-chunk critical path and still yields the GIL.
-            time.sleep(0.001)
+            # Adaptive backoff, as the poll is on the per-chunk critical path and still yields the GIL.
+            time.sleep(sleep_s)
+            sleep_s = min(sleep_s * 2, 0.001)
 
 
 def bounded_stream_sync(stream: torch.cuda.Stream, timeout_s: float, what: str, *, abort: Callable[[], None]) -> None:

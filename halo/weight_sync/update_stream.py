@@ -81,7 +81,10 @@ class UpdateStream(ABC):
         return self._chunks_sent == 0
 
     def scope_co_load_groups(self, module_names: Iterable[str]) -> None:
-        """Narrow the co-load groups to the members the pushed model's modules declare."""
+        """Narrow the co-load groups to the members the pushed model's modules declare; none declared, none held."""
+        if not self.CO_LOADED_PARAM_GROUPS:
+            self._co_load_groups = ()
+            return
         self._co_load_groups = declared_co_load_groups(self.CO_LOADED_PARAM_GROUPS, module_names)
 
     def buffer_param(self, name: str, snapshot: torch.Tensor) -> None:
@@ -110,8 +113,10 @@ class UpdateStream(ABC):
         chunk, held = split_co_loaded(self._param_buffer, self._co_load_groups)
         if not chunk:
             return
-        # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
-        self.complete_snapshots()
+        # Only before the quiesce, so a sticky CUDA error here leaves the engine serving; chunks 2..N are
+        # ordered after the previous chunk's GPU-side broadcast by the update's own events.
+        if not self._update_open:
+            self.complete_snapshots()
         self._open_update()
         self._transmit_chunk(chunk)
         # Dropped only once on the wire, as a replayable failed chunk is re-sent by the reconnect path.

@@ -32,20 +32,25 @@ class ExpertGather:
         *,
         device: torch.device | str,
         ready: torch.cuda.Event | None,
+        converted: bool = False,
     ):
         self._layout = layout
         self._gathered = gathered
         self._device = device
         self._ready = ready
+        self._converted = converted
 
     def finish(self) -> dict:
-        """The hub-layout tensors on ``device``; ``{}`` where nothing was retained."""
+        """The hub-layout tensors on ``device``; ``{}`` where nothing was retained. ``converted`` skips the layout
+        transform, already run on the gather side stream."""
         gathered, self._gathered = self._gathered, {}
         if self._ready is not None:
             stream = torch.cuda.current_stream()
             stream.wait_event(self._ready)
             for tensor in gathered.values():
                 tensor.record_stream(stream)
+        if self._converted:
+            return gathered
         return to_hub_expert_tensors(self._layout, gathered, device=self._device) if gathered else {}
 
 
@@ -160,11 +165,16 @@ class EPGatherMixin:
                     local[attr] = (local[attr].float() + delta).to(local[attr].dtype)
             gathered = self.gather_expert_tensors(local, retain=retain, dst=dst)
             del local
+            # On the gather side stream, so the layout transform overlaps the next layer's collectives; only on
+            # CUDA, where the stream runs at all.
+            converted = stream is not None and bool(gathered) and torch.device(device).type == "cuda"
+            if converted:
+                gathered = to_hub_expert_tensors(layout, gathered, device=device)
             ready = None
             if stream is not None:
                 ready = torch.cuda.Event()
                 ready.record(stream)
-        return ExpertGather(layout, gathered, device=device, ready=ready)
+        return ExpertGather(layout, gathered, device=device, ready=ready, converted=converted)
 
     def gather_expert_state_dict(
         self,

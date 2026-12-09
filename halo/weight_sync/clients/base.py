@@ -259,6 +259,10 @@ class WeightSyncClientBase(UpdateStream, ABC):
         adapter = HTTPAdapter(max_retries=retry_policy)
         self._session.mount("http://", adapter)
         self._session.mount("https://", adapter)
+        self._no_retry_session = requests.Session()
+        no_retry_adapter = HTTPAdapter(max_retries=Retry(total=0))
+        self._no_retry_session.mount("http://", no_retry_adapter)
+        self._no_retry_session.mount("https://", no_retry_adapter)
 
         parsed = urlparse(base_url)
         if not parsed.hostname:
@@ -403,7 +407,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
             if retry:
                 resp = self._session.request(method, url, timeout=timeout, **kwargs)
             else:
-                resp = requests.request(method, url, timeout=timeout, **kwargs)
+                resp = self._no_retry_session.request(method, url, timeout=timeout, **kwargs)
         except requests.exceptions.ConnectionError as e:
             # A body that stalls after the headers surfaces as a ConnectionError wrapping urllib3's read timeout,
             # which no bounded wait would name as an expiry.
@@ -725,6 +729,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
 
     def close_http_session(self) -> None:
         self._session.close()
+        self._no_retry_session.close()
 
     def _served_model_cards(self) -> list[dict]:
         return list(self.request("GET", "/v1/models", retry=True, timeout=HTTP_PROBE_TIMEOUT_S).json().get("data", []))
