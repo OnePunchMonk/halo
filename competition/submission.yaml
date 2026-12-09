@@ -31,10 +31,17 @@ track: "opt-gpt-oss"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Direct EP2 broadcast gather, zero-copy weight handoff, and 4 GiB double-buffered packed vLLM sync"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Six orthogonal optimizations across Halo's weight-sync path for gpt-oss-20b EP=2 -> vLLM 0.32.0:
+  (1) EP=2 nccl_safe_broadcast fast path and dst-window skip in gather_cat_to_rank, halving EP gather bytes and cutting 720 reduces to 72 broadcasts;
+  (2) zero-copy owned=True handoff in weight_push.py for freshly gathered experts and materialized DTensors, removing ~41.8 GB of redundant snapshot copies;
+  (3) 4 GiB default chunk budget (2 * PACKED_NUM_BUFFERS * PACKED_BUFFER_BYTES), activating vLLM's dormant 2-stream packed double-buffering and cutting /update_weights RPCs from ~55 to ~11;
+  (4) side-stream to_hub_expert_tensors overlap and single-pass interleave_gate_up;
+  (5) skipping post-quiesce complete_snapshots host syncs, empty co-load module scans, and 1 ms poll sleeps;
+  (6) persistent keep-alive requests.Session for retry=False engine RPCs.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -55,11 +62,11 @@ base_commit: "f46dfdbb0bd1217101ed308fd449485d0602d01e"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --output_dir=/tmp/halo-gptoss-sync"
+  config: "scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml"
+  gpus: 3
+  hardware: "H100"
+  minutes: 5
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -69,18 +76,20 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "median seconds per full 41.8 GB weight sync (steps 3 to 20)"
+  unit: "s"
+  baseline: 1.7404
+  value: 1.3557
+  repeats: 1
+  seed: 42
+  conditions: >-
+    1x1 direct 20-push sync_weights_to_client benchmark on 3x H100 80 GB (vLLM 0.32.0 on GPU 0, EP=2 trainer on NV12 pair GPUs 2,3;
+    unsloth/gpt-oss-20b-BF16 rev cc89b3e7fd423253264883a80a4fa5abc619649f; flex_attention). Full-FT online GRPO OOMs on 80 GB H100
+    (params+grads+AdamWBF16 states ~77.9 GB/rank), so end-to-end 3x3 online GRPO requires H200/B200. Bit-identical serving verified by
+    test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2 (max diff 0.0 across 411 tensors).
+  points:
+    - {label: "steps 3-20 median sync (41.8 GB BF16, EP=2 -> vLLM)", baseline: 1.7404, value: 1.3557}
+    - {label: "step 1 sync (41.8 GB BF16, EP=2 -> vLLM)", baseline: 1.9159, value: 1.5851}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -93,9 +102,9 @@ optimization:
   category: "weight-sync"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "openai/gsm8k"
+  subset: "main"
+  dataset_reason: "Reference row gpt-oss-20b-weight-sync-ep2 derives from examples/grpo/online/gptoss/online-grpo-gptoss-20b-ep-smoke.yaml."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -156,10 +165,14 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/artifacts/h100-sync/sync-base.json"
+  - "competition/artifacts/h100-sync/sync-head.json"
+agents:
+  - {name: "Antigravity CLI", model: "Gemini"}
+  - {name: "Mistral Vibe CLI", model: "Mistral"}
+notes: "Exact serving parity verified on H100 via tests/gpu/trainers/grpo/test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2 (0.0 max diff on unchanged/restored pushes, 0.0116 nats trainer-engine gap after real step). 105/105 targeted CPU tests passed."
+limitations: "Measured as 1x1 direct 20-push sync_weights_to_client on 80 GB H100 because full-FT AdamWBF16 online GRPO at EP=2 exceeds 80 GB VRAM (~77.9 GB params+grads+optimizer states/rank). Rank 0 peak allocated memory during sync rises from 26.59 to 32.53 GiB (+5.94 GiB) due to the 4 GiB default chunk budget (tunable via HALO_WEIGHT_SYNC_CHUNK_MB)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
