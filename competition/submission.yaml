@@ -31,10 +31,10 @@ track: opt-nemotron
 partner_tracks: [lovable]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fast tokenizers encode raw text in a byte-balanced pool of their own, one Rust call per chunk"
+title: "7.49x faster raw-text tokenization via gigatoken bulk encode, threaded Arrow/NumPy batching, and direct local Parquet loading"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "In text mode under the hf backend, Halo tokenized each row with its own tokenizer call inside datasets.map, wrote a shard per worker, concatenated them and read every row back for the rejected-row filter. A fast tokenizer now encodes in forked workers (halo/data/pipeline/text_encode_pool.py): each takes a contiguous range of equal text bytes, calls the Rust encode_batch_fast once, leaves empty and non-string rows out and returns Arrow list columns, which the parent writes in order to one cache file. Ids, rows and order are the row map's; the batch digest is unchanged."
+description: "In text mode under the hf backend, Halo tokenized each row with its own tokenizer call inside datasets.map, wrote a shard per worker, concatenated them and read every row back for the rejected-row filter. A fast tokenizer now encodes in a byte-balanced fork pool (halo/data/pipeline/text_encode_pool.py) or, when gigatoken matches the HF tokenizer on Halo's probes, added tokens and first 32 rows, in one threaded gigatoken encode_batch call (halo/data/pipeline/text_bulk_encode.py). Follow-up steps cut the remaining serial wrapper: contiguous untruncated batches use a 1-byte boolean EOS mask + shared ones buffer built across threads, scratch-mode runs return an in-memory Dataset with deterministic fingerprint passed at init (skipping 525 MB throwaway disk I/O and table hashing), single local Parquet files load via pyarrow.parquet.read_table with pinned threads + mmap + deterministic fingerprint, gigatoken loads local tokenizer.json directly while overlapping init with text extraction, and fast_text_encoder serialization is deferred when unused. Ids, rows and order match base bit for bit."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -72,21 +72,21 @@ result:
   unit: text-tokens/s
   repeats: 3
   seed: null
-  baseline: 3837925.9
-  value: 19623595.6
+  baseline: 3715507.5
+  value: 27831053.7
   conditions: 'reference row nemotron-3.5-lightning-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
     16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 5.1131 (+411.31%): the geometric mean of the speedups
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 7.4905 (+649.05%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 43.7/21.8, 21.7. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 21.9/21.9. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.78/0.09 by process tree, 0.78/0.09
+    head''s warm-up launch: whole sample 44.6/20.3, 20.4. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 24.4/24.3. The head''s warm-up launch in the clock over its measured median: whole sample 1.01. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.79/0.11 by process tree, 0.79/0.11
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 3837925.9
-    value: 19623595.6
+    baseline: 3715507.5
+    value: 27831053.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -165,7 +165,7 @@ writeup: "https://huggingface.co/spaces/OnePunchMonk101010/halo-tokenization"   
 artifacts: [competition/results/nemotron-3.5-lightning-tokenization-cpu16.json]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Mistral Vibe", model: "mistral-large-4-0"}, {name: "Cursor Agent", model: "auto"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "Text mode with a fast (Rust) HF tokenizer only; slow tokenizers, the gigatoken backend, chat and vision data keep the row map. About 94% of worker time is now the Rust encoder, so the rest of the gain would have to come from inside the tokenizer. Measured on HF Jobs CPUs, not on the judges' machine."     # free form: where it does not help, what it costs, what you did not test
+limitations: "Only text mode with a fast (Rust) HF tokenizer takes the new paths; slow tokenizers, the gigatoken backend, chat and vision data keep the row map. Gigatoken equivalence is checked on Halo's fixed probes, every added token, and the split's first 32 rows (not every row in code, though compare.py verified all 100,000 rows' batch_digests bit-for-bit on every launch). Remaining 20.3 s launch time is mostly process start, imports, tokenizer load, and digest hashing. Measured on HF Jobs CPUs, not on the judges' machine."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
