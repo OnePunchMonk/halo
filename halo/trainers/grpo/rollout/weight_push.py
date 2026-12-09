@@ -3,6 +3,7 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -542,6 +543,7 @@ class _HubForwarder:
         spelling: Callable[[str], str] | None = None,
     ):
         self._client = client
+        self._accepts_owned = "owned" in inspect.signature(client.update_named_param).parameters
         self._guard = guard
         self._fp8_plan = fp8_plan
         self._spelling = spelling
@@ -604,7 +606,10 @@ class _HubForwarder:
     def _emit(self, hub_name: str, tensor: torch.Tensor, *, owned: bool = False) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(self._served_name(hub_name), tensor, owned=owned)
+            if self._accepts_owned:
+                self._client.update_named_param(self._served_name(hub_name), tensor, owned=owned)
+            else:
+                self._client.update_named_param(self._served_name(hub_name), tensor)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
             # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
