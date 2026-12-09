@@ -101,12 +101,23 @@ def _gather_windows(
     dst: int,
     group: dist.ProcessGroup | None,
     window_of: Callable[[int, int], torch.Tensor],
+    dst_span: tuple[int, int] | None = None,
+    fill: bool = True,
 ) -> Iterator[tuple[int, torch.Tensor]]:
     """COLLECTIVE per step: SUM-reduce the ``total`` bytes to ``dst`` in windows, this rank contributing ``source``
     (uint8) at ``[begin, end)`` and zeros elsewhere. ``window_of(start, stop)`` supplies the buffer of a window, which
-    is zeroed first and yielded with its start after each reduce."""
+    is zeroed first and yielded with its start after each reduce. A window wholly inside ``dst_span`` needs no reduce:
+    the other ranks contribute zeros there, so ``fill`` copies this rank's span into the window and yields it, and
+    without ``fill`` the window is skipped altogether."""
     for start in range(0, total, _GATHER_WINDOW_BYTES):
         stop = min(start + _GATHER_WINDOW_BYTES, total)
+        if dst_span is not None and start >= dst_span[0] and stop <= dst_span[1]:
+            if not fill:
+                continue
+            window = window_of(start, stop)
+            window.copy_(source[start - begin : stop - begin])
+            yield start, window
+            continue
         window = window_of(start, stop).zero_()
         low, high = max(begin, start), min(end, stop)
         if low < high:
@@ -193,6 +204,28 @@ def all_gather_cat(tensor: torch.Tensor, dim: int, group, world_size: int) -> to
     return gathered
 
 
+def _gather_cat_pair(
+    tensor: torch.Tensor, group: dist.ProcessGroup | None, dst: int, *, receive: bool
+) -> torch.Tensor | None:
+    """COLLECTIVE over a two-rank ``group``: the pair fast path of :func:`gather_cat_to_rank`, one broadcast instead
+    of a reduce per half."""
+    dst_pos = dist.get_group_rank(group, dst) if group is not None else dst
+    peer_pos = 1 - dst_pos
+    peer_global = dist.get_process_group_ranks(group)[peer_pos] if group is not None else peer_pos
+    if dist.get_rank() != dst:
+        nccl_safe_broadcast(tensor, src=peer_global, group=group)
+        return None
+    if not receive:
+        discard = torch.empty_like(tensor)
+        nccl_safe_broadcast(discard, src=peer_global, group=group)
+        return None
+    n = tensor.shape[0]
+    result = torch.empty((n * 2, *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device)
+    result[dst_pos * n : (dst_pos + 1) * n].copy_(tensor)
+    nccl_safe_broadcast(result[peer_pos * n : (peer_pos + 1) * n], src=peer_global, group=group)
+    return result
+
+
 def gather_cat_to_rank(
     tensor: torch.Tensor, group: dist.ProcessGroup | None, world_size: int, *, dst: int, receive: bool = True
 ) -> torch.Tensor | None:
@@ -205,10 +238,14 @@ def gather_cat_to_rank(
     if world_size <= 1:
         return tensor
     tensor = tensor.contiguous()
+    if world_size == 2:
+        return _gather_cat_pair(tensor, group, dst, receive=receive)
     position = dist.get_rank(group)
     sends = tensor.view(-1).view(torch.uint8)
     total = sends.numel() * world_size
     begin, end = position * sends.numel(), (position + 1) * sends.numel()
+    dst_pos = dist.get_group_rank(group, dst) if group is not None else dst
+    dst_span = (dst_pos * sends.numel(), (dst_pos + 1) * sends.numel())
     result = None
     if receive and dist.get_rank() == dst:
         result = torch.empty(
@@ -225,6 +262,8 @@ def gather_cat_to_rank(
         dst=dst,
         group=group,
         window_of=lambda start, stop: wire[start:stop] if result is not None else scratch[: stop - start],
+        dst_span=dst_span,
+        fill=result is not None,
     ):
         pass
     return result
