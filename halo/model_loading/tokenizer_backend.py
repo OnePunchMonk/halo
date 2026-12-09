@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 if TYPE_CHECKING:
@@ -127,11 +128,23 @@ def resolve_gigatoken_bulk_encoder(tokenizer: PreTrainedTokenizer, samples: list
     cannot load the tokenizer or differs on one, so the caller keeps the HF encoder."""
     if gigatoken is None:
         return None
+    source: Any = tokenizer
+    name_or_path = getattr(tokenizer, "name_or_path", None)
+    if isinstance(name_or_path, str):
+        local_json = os.path.join(name_or_path, "tokenizer.json")
+        if os.path.isfile(local_json):
+            source = local_json
     try:
-        encoder = gigatoken.Tokenizer(tokenizer)
-    except Exception as exc:  # gigatoken refuses a tokenizer it cannot rebuild; the HF encoder still serves it
-        logger.info("gigatoken cannot load %s (%s); encoding with the HF tokenizer.", tokenizer.name_or_path, exc)
-        return None
+        encoder = gigatoken.Tokenizer(source)
+    except Exception:
+        if source is tokenizer:
+            logger.info("gigatoken cannot load %s; encoding with the HF tokenizer.", name_or_path)
+            return None
+        try:
+            encoder = gigatoken.Tokenizer(tokenizer)
+        except Exception as exc:  # gigatoken refuses a tokenizer it cannot rebuild; the HF encoder still serves it
+            logger.info("gigatoken cannot load %s (%s); encoding with the HF tokenizer.", name_or_path, exc)
+            return None
     # Every added token, special or not, between words: where an encoder that splits them differently would show it.
     added = [token.content for token in tokenizer.added_tokens_decoder.values()]
     probes = [*_equivalence_probes(tokenizer), " text between ".join(added), *samples]

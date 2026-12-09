@@ -5,6 +5,7 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
@@ -94,7 +95,12 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             if builder is not None:
                 if builder == "parquet" and os.path.isfile(key) and os.path.getsize(key) <= 2 * 1024**3:
                     # One local parquet file: read it directly instead of routing through the parquet builder.
-                    table = pq.read_table(key, use_threads=True)
+                    if hasattr(os, "sched_getaffinity"):
+                        pinned = len(os.sched_getaffinity(0))
+                        if pinned > 0:
+                            pa.set_cpu_count(pinned)
+                            pa.set_io_thread_count(pinned)
+                    table = pq.read_table(key, use_threads=True, memory_map=True)
                     stat = os.stat(key)
                     fingerprint = hashlib.md5(
                         f"{os.path.abspath(key)}|{stat.st_size}|{stat.st_mtime_ns}".encode()

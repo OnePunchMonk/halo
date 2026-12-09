@@ -107,6 +107,15 @@ def _write_batches(batches: Iterator[pa.RecordBatch], features: Features, cache_
     os.replace(partial, cache_file_name)
 
 
+def extract_kept_texts(dataset: Dataset, text_field: str) -> list[str]:
+    """The non-empty strings of ``dataset[text_field]`` in row order."""
+    if not len(dataset):
+        return []
+    if getattr(dataset, "_indices", None) is None:
+        return _kept_texts(dataset.data.column(text_field))
+    return _kept_texts(dataset.select_columns(text_field).with_format("arrow")[:][text_field])
+
+
 def build_bulk_text_encode_operation(
     dataset: Dataset,
     encoder: Any,
@@ -116,6 +125,7 @@ def build_bulk_text_encode_operation(
     max_length: int,
     text_field: str,
     truncate: bool,
+    prefetched_texts: list[str] | None = None,
 ) -> Callable[..., Dataset]:
     """The work :func:`coordinated_dataset_operation` runs: encode every row of ``dataset`` with gigatoken's
     ``encode_batch`` into ``cache_file_name``, or load that file when an earlier rank or run wrote it. ``eos_id`` None
@@ -125,13 +135,7 @@ def build_bulk_text_encode_operation(
     def run(*, num_proc: int | None, load_from_cache_file: bool, cache_file_name: str) -> Dataset:
         if load_from_cache_file and os.path.exists(cache_file_name):
             return Dataset.from_file(cache_file_name)
-        if len(dataset):
-            if getattr(dataset, "_indices", None) is None:
-                texts = _kept_texts(dataset.data.column(text_field))
-            else:
-                texts = _kept_texts(dataset.select_columns(text_field).with_format("arrow")[:][text_field])
-        else:
-            texts = []
+        texts = extract_kept_texts(dataset, text_field) if prefetched_texts is None else prefetched_texts
         encoded = awkward.to_packed(encoder.encode_batch(texts, parallel=bool(num_proc and num_proc > 1)))
         layout = awkward.to_layout(encoded)
         offsets = np.asarray(layout.offsets.data, dtype=np.int64)

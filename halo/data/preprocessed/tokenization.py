@@ -3,10 +3,11 @@
 import functools
 import logging
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
-from datasets import Dataset, Features, Sequence, Value
+from datasets import Dataset, Features, Sequence, Value, is_caching_enabled
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -29,7 +30,7 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_bulk_encode import build_bulk_text_encode_operation
+from halo.data.pipeline.text_bulk_encode import build_bulk_text_encode_operation, extract_kept_texts
 from halo.data.pipeline.text_encode_pool import build_text_encode_operation
 from halo.data.pipeline.text_rows import (
     build_chat_row_processor,
@@ -319,9 +320,16 @@ def _tokenize_text_batched(
     samples = (
         dataset.select(range(min(len(dataset), _BULK_ENCODER_SAMPLES)))[config.text_field] if original_len else []
     )
-    bulk_encoder = resolve_gigatoken_bulk_encoder(
-        tokenizer, [text for text in samples if isinstance(text, str) and text]
-    )
+    sample_texts = [text for text in samples if isinstance(text, str) and text]
+    prefetched_texts: list[str] | None = None
+    if original_len and not is_caching_enabled():
+        # Overlap gigatoken's Rust tokenizer init + probes with PyArrow text extraction while CPUs are idle.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            bulk_future = pool.submit(resolve_gigatoken_bulk_encoder, tokenizer, sample_texts)
+            prefetched_texts = extract_kept_texts(dataset, config.text_field)
+            bulk_encoder = bulk_future.result()
+    else:
+        bulk_encoder = resolve_gigatoken_bulk_encoder(tokenizer, sample_texts)
     build_operation = build_text_encode_operation if bulk_encoder is None else build_bulk_text_encode_operation
     encoder = encoder if bulk_encoder is None else bulk_encoder
     cache_file_name = map_cache_file_name(
@@ -340,15 +348,20 @@ def _tokenize_text_batched(
             "truncate": truncate,
         },
     )
+    op_kwargs: dict[str, Any] = {
+        "eos_id": eos_id,
+        "max_length": config.max_length,
+        "text_field": config.text_field,
+        "truncate": truncate,
+    }
+    if bulk_encoder is not None and prefetched_texts is not None:
+        op_kwargs["prefetched_texts"] = prefetched_texts
     tokenized = coordinated_dataset_operation(
         build_operation(
             dataset,
             encoder,
             _TEXT_OUTPUT_FEATURES,
-            eos_id=eos_id,
-            max_length=config.max_length,
-            text_field=config.text_field,
-            truncate=truncate,
+            **op_kwargs,
         ),
         dataset=dataset,
         operation_name=operation_name,
