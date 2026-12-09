@@ -135,8 +135,17 @@ def resolve_gigatoken_bulk_encoder(tokenizer: PreTrainedTokenizer, samples: list
     # Every added token, special or not, between words: where an encoder that splits them differently would show it.
     added = [token.content for token in tokenizer.added_tokens_decoder.values()]
     probes = [*_equivalence_probes(tokenizer), " text between ".join(added), *samples]
-    expected = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in probes]
-    actual = encoder.encode_batch(probes, parallel=False).to_list()
+    backend_tokenizer = getattr(tokenizer, "backend_tokenizer", None)
+    encode_batch_fast = getattr(backend_tokenizer, "encode_batch_fast", None)
+    expected: list[list[int]] | None = None
+    if encode_batch_fast is not None and getattr(backend_tokenizer, "truncation", None) is None:
+        try:
+            expected = [enc.ids for enc in encode_batch_fast(probes, add_special_tokens=False)]
+        except Exception:  # fall back to the HF tokenizer's per-text call
+            expected = None
+    if expected is None:
+        expected = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in probes]
+    actual = encoder.encode_batch(probes, parallel=True).to_list()
     if expected != actual:
         logger.warning("gigatoken differs from %s on a probe; encoding with the HF tokenizer.", tokenizer.name_or_path)
         return None

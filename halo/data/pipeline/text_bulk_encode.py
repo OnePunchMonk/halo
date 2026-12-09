@@ -2,6 +2,7 @@
 offsets, which numpy truncates, extends with EOS and cuts into Arrow list columns written in row order. The same
 rows and ids as the per-row map, without a Python list per row."""
 
+import hashlib
 import os
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, Features
+from datasets import Dataset, Features, is_caching_enabled
 from datasets.arrow_writer import ArrowWriter
 
 try:
@@ -38,6 +39,7 @@ def _row_batches(
     then given ``eos_id``; a row left with no ids is dropped, as the per-row map drops it."""
     extra = 0 if eos_id is None else 1
     rows = len(offsets) - 1
+    ones_buf: np.ndarray | None = None
     for first in range(0, rows, _ROWS_PER_BATCH):
         last = min(first + _ROWS_PER_BATCH, rows)
         starts = offsets[first:last]
@@ -54,18 +56,37 @@ def _row_batches(
                 f"Rows {first}-{first + len(lengths)} hold {int(row_offsets[-1])} token ids, past the int32 offsets of "
                 f"an Arrow list column. Lower _ROWS_PER_BATCH so each batch holds fewer."
             )
-        ids = np.empty(int(row_offsets[-1]), dtype=np.int32)
-        # Each kept id moves by its row's shift: the row's output start minus its source start.
-        source_starts = np.repeat(starts, keep)
-        within_row = np.arange(len(source_starts)) - np.repeat(np.cumsum(keep) - keep, keep)
-        ids[np.repeat(row_offsets[:-1], keep) + within_row] = flat[source_starts + within_row]
-        if eos_id is not None:
-            ids[row_offsets[1:] - 1] = eos_id
+        if not truncate and bool(kept.all()):
+            # Every row kept and untruncated: the batch is one contiguous slice of ``flat``.
+            seg = flat[int(offsets[first]) : int(offsets[last])]
+            if eos_id is None:
+                ids = np.ascontiguousarray(seg, dtype=np.int32)
+            else:
+                ids = np.empty(int(row_offsets[-1]), dtype=np.int32)
+                is_eos = np.zeros(len(ids), dtype=bool)
+                is_eos[row_offsets[1:] - 1] = True
+                ids[is_eos] = eos_id
+                ids[~is_eos] = seg
+        else:
+            ids = np.empty(int(row_offsets[-1]), dtype=np.int32)
+            # Each kept id moves by its row's shift: the row's output start minus its source start.
+            starts32 = starts.astype(np.int32)
+            keep32 = keep.astype(np.int32)
+            row_offsets32 = row_offsets.astype(np.int32)
+            source_starts = np.repeat(starts32, keep32)
+            within_row = np.arange(len(source_starts), dtype=np.int32) - np.repeat(
+                np.cumsum(keep32) - keep32, keep32
+            )
+            ids[np.repeat(row_offsets32[:-1], keep32) + within_row] = flat[source_starts + within_row]
+            if eos_id is not None:
+                ids[row_offsets32[1:] - 1] = eos_id
+        if ones_buf is None or len(ones_buf) < len(ids):
+            ones_buf = np.ones(len(ids), dtype=np.int8)
         list_offsets = pa.array(row_offsets.astype(np.int32))
         yield pa.record_batch(
             {
                 "input_ids": pa.ListArray.from_arrays(list_offsets, pa.array(ids)),
-                "attention_mask": pa.ListArray.from_arrays(list_offsets, pa.array(np.ones(len(ids), dtype=np.int8))),
+                "attention_mask": pa.ListArray.from_arrays(list_offsets, pa.array(ones_buf[: len(ids)])),
             }
         )
 
@@ -104,18 +125,24 @@ def build_bulk_text_encode_operation(
     def run(*, num_proc: int | None, load_from_cache_file: bool, cache_file_name: str) -> Dataset:
         if load_from_cache_file and os.path.exists(cache_file_name):
             return Dataset.from_file(cache_file_name)
-        texts = (
-            _kept_texts(dataset.select_columns(text_field).with_format("arrow")[:][text_field]) if len(dataset) else []
-        )
+        if len(dataset):
+            if getattr(dataset, "_indices", None) is None:
+                texts = _kept_texts(dataset.data.column(text_field))
+            else:
+                texts = _kept_texts(dataset.select_columns(text_field).with_format("arrow")[:][text_field])
+        else:
+            texts = []
         encoded = awkward.to_packed(encoder.encode_batch(texts, parallel=bool(num_proc and num_proc > 1)))
         layout = awkward.to_layout(encoded)
         offsets = np.asarray(layout.offsets.data, dtype=np.int64)
         flat = np.asarray(layout.content.data)
-        if flat.size and int(flat.max()) > np.iinfo(np.int32).max:
+        if flat.size and flat.dtype != np.int32 and int(flat.max()) > np.iinfo(np.int32).max:
             raise ValueError(f"gigatoken returned id {int(flat.max())}, past the int32 input_ids column.")
-        _write_batches(
-            _row_batches(offsets, flat, eos_id=eos_id, cap=cap, truncate=truncate), features, cache_file_name
-        )
+        batches = list(_row_batches(offsets, flat, eos_id=eos_id, cap=cap, truncate=truncate))
+        if not is_caching_enabled():
+            fingerprint = hashlib.md5(cache_file_name.encode()).hexdigest()
+            return Dataset(pa.Table.from_batches(batches, schema=features.arrow_schema), fingerprint=fingerprint)
+        _write_batches(iter(batches), features, cache_file_name)
         return Dataset.from_file(cache_file_name)
 
     return run

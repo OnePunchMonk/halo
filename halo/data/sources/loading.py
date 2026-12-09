@@ -5,6 +5,7 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -91,6 +92,15 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder is not None:
+                if builder == "parquet" and os.path.isfile(key) and os.path.getsize(key) <= 2 * 1024**3:
+                    # One local parquet file: read it directly instead of routing through the parquet builder.
+                    table = pq.read_table(key, use_threads=True)
+                    stat = os.stat(key)
+                    fingerprint = hashlib.md5(
+                        f"{os.path.abspath(key)}|{stat.st_size}|{stat.st_mtime_ns}".encode()
+                    ).hexdigest()
+                    train = Dataset(table, fingerprint=fingerprint)
+                    return DatasetDict({"train": train})
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
         except (FileNotFoundError, OSError, ValueError) as e:
