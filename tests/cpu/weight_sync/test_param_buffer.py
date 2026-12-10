@@ -194,7 +194,7 @@ def test_sglang_declares_one_request_per_chunk(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"), [(None, 4 * PACKED_BUFFER_BYTES), ("2048", 2 * 2**30), ("0", 4 * PACKED_BUFFER_BYTES)]
+    ("value", "expected"), [(None, 6 * PACKED_BUFFER_BYTES), ("2048", 2 * 2**30), ("0", 6 * PACKED_BUFFER_BYTES)]
 )
 def test_the_chunk_budget_is_read_once_from_the_env_in_megabytes(monkeypatch, value, expected):
     """The default carries two packed buffers per stream (4 GiB), the size a chunk is re-packed into on the way

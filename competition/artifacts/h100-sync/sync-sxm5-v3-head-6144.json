@@ -1,0 +1,25 @@
+{
+  "side": "head_6144",
+  "pushes": 12,
+  "first_sync_s": 0.6483,
+  "median_steps_3_to_20_s": 0.3996,
+  "mean_steps_3_to_20_s": 0.4006,
+  "min_steps_3_to_20_s": 0.3964,
+  "max_steps_3_to_20_s": 0.415,
+  "all_sync_s": [
+    0.6483,
+    0.4017,
+    0.3996,
+    0.3976,
+    0.3984,
+    0.4007,
+    0.3997,
+    0.4019,
+    0.3964,
+    0.415,
+    0.4003,
+    0.3966
+  ],
+  "rank0_peak_alloc_gib": 41.43,
+  "rank0_peak_reserved_gib": 45.36
+}
