@@ -63,6 +63,14 @@ def is_gelu_tanh_activation(act_fn: object) -> bool:
     return _computes_exactly(act_fn, lambda x: torch.nn.functional.gelu(x, approximate="tanh"), "tanh-GELU")
 
 
+def relu2_eager(x: torch.Tensor) -> torch.Tensor:
+    return torch.nn.functional.relu(x).square()
+
+
+def is_relu2_activation(act_fn: object) -> bool:
+    return _computes_exactly(act_fn, relu2_eager, "relu2")
+
+
 def silu_mul_eager(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.silu(gate) * up
 
@@ -382,3 +390,65 @@ def resolve_clamped_glu_mul(
         return activated * up.clamp(min=-limit, max=limit)
 
     return clamped_glu_mul_eager
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _relu2_fwd_kernel(x_ptr, out_ptr, n_rows, width, stride_x, BLOCK_M: tl.constexpr, ROWS: tl.constexpr):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = col_mask & (row < n_rows)
+        x = tl.load(x_ptr + row * stride_x + cols, mask=mask).to(tl.float32)
+        pos = tl.maximum(x, 0.0)
+        tl.store(out_ptr + row * width + cols, pos * pos, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _relu2_bwd_kernel(
+    x_ptr, dout_ptr, dx_ptr, n_rows, width, stride_x, stride_dout, BLOCK_M: tl.constexpr, ROWS: tl.constexpr
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = col_mask & (row < n_rows)
+        x = tl.load(x_ptr + row * stride_x + cols, mask=mask).to(tl.float32)
+        dout = tl.load(dout_ptr + row * stride_dout + cols, mask=mask).to(tl.float32)
+        dx = tl.where(x > 0.0, 2.0 * x * dout, 0.0)
+        tl.store(dx_ptr + row * width + cols, dx, mask=mask)
+
+
+class _FusedRelu2(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        x_rows = _as_rows(x)
+        n_rows, width = x_rows.shape
+        out = torch.empty((n_rows, width), device=x_rows.device, dtype=x_rows.dtype)
+        if n_rows > 0 and width > 0:
+            grid, tile = _glu_launch(n_rows, width)
+            _relu2_fwd_kernel[grid](x_rows, out, n_rows, width, x_rows.stride(0), **tile)
+        ctx.save_for_backward(x_rows)
+        return out.view(x.shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (x_rows,) = ctx.saved_tensors
+        n_rows, width = x_rows.shape
+        dout_rows = _as_rows(grad_out)
+        dx = torch.empty((n_rows, width), device=x_rows.device, dtype=x_rows.dtype)
+        if n_rows > 0 and width > 0:
+            grid, tile = _glu_launch(n_rows, width)
+            _relu2_bwd_kernel[grid](
+                x_rows, dout_rows, dx, n_rows, width, x_rows.stride(0), dout_rows.stride(0), **tile
+            )
+        return dx.view(grad_out.shape)
+
+
+def fused_relu2(x: torch.Tensor) -> torch.Tensor:
+    """Fused ``relu(x)^2`` saving only ``x`` for backward, avoiding the intermediate ``relu(x)`` activation."""
+    if x.is_cuda and fused_glu_enabled() and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        return _FusedRelu2.apply(x)
+    return relu2_eager(x)

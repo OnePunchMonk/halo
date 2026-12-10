@@ -8,7 +8,7 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 
-from halo.env import env_positive_int
+from halo.env import env_flag, env_positive_int
 from halo.runtime.collectives import collective_device
 
 # Flat-buffer cap for bucketed reduction: bounds the transient cat allocation while keeping collectives few.
@@ -17,6 +17,10 @@ BUCKET_MAX_BYTES = GRAD_BUCKET_MB * 1024 * 1024
 # Buckets in flight: after backward the only latency to hide is the sweep's own framing (cat, fp32
 # upcast, scatter-back). Peak transient is this many flat buffers, 3x under ``fp32`` (bf16 flat + upcast).
 BUCKET_MAX_INFLIGHT = 2
+# Overlap per-parameter EP backward grad hooks with later backward ops (bounded to 4 live fp32 buffers).
+_ASYNC_GRAD_HOOKS = env_flag("HALO_EP_ASYNC_GRAD_HOOKS", True)
+_HOOK_MAX_INFLIGHT = 4
+_pending_hook_reduces: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, dist.Work, float | None]] = []
 
 
 class _PendingChunk(NamedTuple):
@@ -35,6 +39,55 @@ def _scale_and_write_back(buf: torch.Tensor, target: torch.Tensor, divisor: floa
         buf.div_(divisor)
     if buf is not target:
         target.copy_(buf)
+
+
+def _finish_hook_reduce(
+    entry: tuple[torch.Tensor, torch.Tensor, torch.Tensor, dist.Work, float | None],
+) -> None:
+    grad, t, buf, work, divisor = entry
+    work.wait()
+    _scale_and_write_back(buf, t, divisor)
+    if t is not grad:
+        grad.copy_(t)
+
+
+def drain_pending_grad_hooks() -> None:
+    """Wait for and write back every in-flight :func:`reduce_grad_async` from the active backward."""
+    if not _pending_hook_reduces:
+        return
+    pending = _pending_hook_reduces[:]
+    _pending_hook_reduces.clear()
+    for entry in pending:
+        _finish_hook_reduce(entry)
+
+
+def reduce_grad_async(
+    grad: torch.Tensor,
+    *,
+    op: dist.ReduceOp = dist.ReduceOp.SUM,
+    divisor: float | None = None,
+    group: dist.ProcessGroup | None = None,
+    fp32: bool = False,
+) -> None:
+    """Async variant of :func:`reduce_grad` for in-backward hooks: overlaps NCCL with later backward ops while
+    keeping at most :data:`_HOOK_MAX_INFLIGHT` fp32 buffers live, and drains via an autograd final callback so every
+    gradient is complete before ``backward()`` returns. Falls back to synchronous :func:`reduce_grad` off CUDA, when
+    disabled via ``HALO_EP_ASYNC_GRAD_HOOKS=0``, or outside an active backward pass."""
+    if not _ASYNC_GRAD_HOOKS or not grad.is_cuda:
+        reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
+        return
+    if not _pending_hook_reduces:
+        try:
+            torch.autograd.Variable._execution_engine.queue_callback(drain_pending_grad_hooks)
+        except RuntimeError:
+            reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
+            return
+    t = grad if grad.is_contiguous() else grad.contiguous()
+    buf = t.float() if fp32 and t.dtype != torch.float32 else t
+    work = dist.all_reduce(buf, op=op, group=group, async_op=True)
+    _pending_hook_reduces.append((grad, t, buf, work, divisor))
+    if len(_pending_hook_reduces) >= _HOOK_MAX_INFLIGHT:
+        _finish_hook_reduce(_pending_hook_reduces.pop(0))
 
 
 def reduce_grad(

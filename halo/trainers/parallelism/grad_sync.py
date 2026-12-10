@@ -15,7 +15,7 @@ from halo.distributed.fsdp import (
     fsdp2_param_groups,
     reject_unfinished_fsdp2_backward,
 )
-from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.grad_reduce import agree_grad_presence, drain_pending_grad_hooks, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.runtime.ranks import is_global_main_process
@@ -161,6 +161,7 @@ class GradientSyncMixin:
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
         divide cannot absorb."""
         ep_cfg = require_ep_config(self._ep_config)
+        drain_pending_grad_hooks()
         if not ep_cfg.runs_post_backward_sweep:
             return
         # The expert leg (SUM/world_size) is not idempotent: a second pass halves every expert grad.

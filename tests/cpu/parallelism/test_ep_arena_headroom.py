@@ -48,11 +48,13 @@ def test_headroom_within_a_domain_is_not_clamped(needed):
 def test_the_gin_ceiling_clamps_across_domains_only(monkeypatch):
     monkeypatch.setattr(capacity_mod, "GIN_MAX_TOKENS_PER_RANK", 8192)
     assert _capacity(8192, spans_domains=True) == 8192
-    assert _capacity(6144, spans_domains=True) == 8192
-    assert _capacity(4096, spans_domains=True) == 6144
-    assert _capacity(8192, spans_domains=False) == 12288
+    assert _capacity(7680, spans_domains=True) == 8192
+    assert _capacity(4096, spans_domains=True) == ep_dispatch_capacity(math.ceil(4096 * ARENA_HEADROOM))
+    assert _capacity(8192, spans_domains=False) == ep_dispatch_capacity(math.ceil(8192 * ARENA_HEADROOM))
     monkeypatch.setattr(capacity_mod, "GIN_MAX_TOKENS_PER_RANK", 0)
-    assert _capacity(8192, spans_domains=True) == 12288, "0 disables the ceiling, as for the dispatch check"
+    assert _capacity(8192, spans_domains=True) == ep_dispatch_capacity(math.ceil(8192 * ARENA_HEADROOM)), (
+        "0 disables the ceiling, as for the dispatch check"
+    )
 
 
 @pytest.mark.parametrize("spans_domains", [False, True])

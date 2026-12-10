@@ -11,7 +11,7 @@ import torch.distributed as dist
 from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.distributed.grad_reduce import reduce_grad
+from halo.distributed.grad_reduce import reduce_grad_async
 
 
 def should_sync_gradients() -> bool:
@@ -26,7 +26,7 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
 
     def router_grad_hook(param):
         if param.grad is not None and should_sync_gradients():
-            reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            reduce_grad_async(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 
     return router_grad_hook
 

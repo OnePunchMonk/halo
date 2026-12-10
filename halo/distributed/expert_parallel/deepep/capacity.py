@@ -24,7 +24,7 @@ DEEPEP_HIDDEN_ALIGN = 256
 GIN_MAX_TOKENS_PER_RANK = env_non_negative_int("HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK", 8192)
 # A build or grow sizes the elastic arena to this multiple of the capacity needed, so a slowly rising high-water
 # mark does not rebuild it mid-step. A constant, not a knob: the size feeds a collective every rank must agree on.
-ARENA_HEADROOM = 1.5
+ARENA_HEADROOM = 1.1
 
 
 class CapacityScope:
