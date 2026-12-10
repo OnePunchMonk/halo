@@ -897,7 +897,13 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self.prepare_chunk_send(chunk)
         declared = self.declare_chunk(chunk, final)
         sent = AsyncCall(partial(self.send_chunk_on_sync_device, chunk), name="the chunk's broadcast")
-        if not final and self._chunks_sent > 0 and self._owns_stager:
+        if (
+            not final
+            and self._chunks_sent > 0
+            and self._owns_stager
+            and self._sync_device is not None
+            and self._sync_device.type == "cuda"
+        ):
             self._pending_chunk = (declared, sent)
             return
         try:
