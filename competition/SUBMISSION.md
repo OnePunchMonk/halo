@@ -12,51 +12,64 @@
 
 ## What changed and why
 
-In text mode under the `hf` backend, Halo tokenized each row with its own tokenizer call inside `datasets.map`,
-which also computes character offsets nobody reads, wrote a shard per worker, concatenated the shards and then
-read every row back into Python for the rejected-row filter. A fast tokenizer now encodes in a pool of its own
-(`halo/data/pipeline/text_encode_pool.py`): forked workers each take a contiguous range of equal text bytes, 16
-ranges per worker, call the Rust `encode_batch_fast` once per range, leave empty and non-string rows out, and
-return Arrow list columns that the parent writes in order to one cache file. Ids, rows and order are the row
-map's, so the batch digest does not change. Slow tokenizers, the gigatoken backend, chat and vision data keep the row map.
+In text mode under the `hf` backend, base Halo tokenized each row with its own call inside `datasets.map`. That call
+also computed character offsets nobody reads. Each worker wrote a shard, the shards were concatenated, and a second
+pass read every row back into Python to drop rejected rows.
 
-Where gigatoken is installed (it is in Halo's image) and gives the tokenizer's exact ids on Halo's equivalence probes,
-every added token and the split's first 32 rows, the pool is skipped: one threaded gigatoken `encode_batch` call
-encodes the whole split (`halo/data/pipeline/text_bulk_encode.py`). If gigatoken cannot load the tokenizer or differs
-from it on those checks, the pool runs.
+Steps 1 to 4 replaced this with a fork pool of Halo's own (`halo/data/pipeline/text_encode_pool.py`). Each worker
+takes contiguous ranges of equal text bytes, 16 ranges per worker. It calls the Rust `encode_batch_fast` once per
+range, leaves empty and non-string rows out, and returns Arrow columns that the parent writes to one file in row order.
 
-Follow-up Steps 6–8 removed the remaining serial wrapper around gigatoken:
-- Contiguous untruncated batches replace 7 `int64` index-scatter arrays with a 1-byte boolean EOS mask and a shared
-  read-only `attention_mask` ones buffer built across threads (`halo/data/pipeline/text_bulk_encode.py`).
-- Under disabled caching (`scratch_dataset_maps`), bulk encode returns an in-memory `Dataset(..., fingerprint=...)`
-  instead of writing and deleting a 525 MB Arrow file; cached runs keep the atomic `ArrowWriter` path.
-- Single local `.parquet` inputs (<= 2 GiB) load directly via `pyarrow.parquet.read_table(use_threads=True, memory_map=True)`
-  with PyArrow threads pinned to `os.sched_getaffinity(0)` and a deterministic `fingerprint` passed at `Dataset` init
-  (`halo/data/sources/loading.py`).
-- `resolve_gigatoken_bulk_encoder` loads local `tokenizer.json` directly, batches HF reference probes with
-  `encode_batch_fast` (when truncation is unset) and `parallel=True` (`halo/model_loading/tokenizer_backend.py`), and
-  runs concurrently on a background thread with `extract_kept_texts` while deferring `fast_text_encoder`'s 17.3 MB
-  `to_str()` + SHA-256 when gigatoken wins in scratch mode (`halo/data/preprocessed/tokenization.py`).
+Step 5 skips the pool when gigatoken, which is already in Halo's image, gives the tokenizer's exact ids on Halo's
+probe texts, a text holding every added token, and the split's first 32 rows. One threaded gigatoken
+`encode_batch` call then encodes the whole split (`halo/data/pipeline/text_bulk_encode.py`). If gigatoken cannot load
+the tokenizer or differs on those checks, the pool runs.
+
+Steps 6 to 8 cut the serial work left around gigatoken:
+- When rows are not truncated, as on this row, row batching marks end-of-sequence positions with a 1-byte yes/no
+  array and reuses one read-only buffer of ones for the attention mask, instead of building 7 temporary `int64`
+  index arrays. The 25 batches run on threads.
+- With caching off (`scratch_dataset_maps`), the result stays in memory as a `Dataset` built with a fingerprint,
+  instead of a 525 MB Arrow file written and then deleted. Cached runs keep the atomic `ArrowWriter` path.
+- A single local `.parquet` file up to 2 GiB loads with `pyarrow.parquet.read_table`, memory-mapped, on the pinned
+  CPUs, with a fingerprint from its path, size and modification time (`halo/data/sources/loading.py`).
+- `resolve_gigatoken_bulk_encoder` reads `tokenizer.json` directly and batches the reference probes
+  (`halo/model_loading/tokenizer_backend.py`). With caching off, as on this row, it runs on a background thread
+  while the texts are extracted.
+- When gigatoken wins with caching off, the HF encoder's 17.3 MB `to_str()` and its SHA-256 are skipped
+  (`halo/data/preprocessed/tokenization.py`).
+
+**Disclosure:** on this row the config asks for `tokenizer_backend: hf`, and the encoder behind it is replaced by
+gigatoken after the checks above. The token ids stay bit-identical: the batch digest of all 100,000 rows matched
+base on every launch.
+
+Ids, rows and order stay those of the per-row map, so the batch digest does not change. Slow tokenizers, the
+gigatoken backend, chat and vision data keep the per-row map.
 
 ![Before and after](figures/tokenize.png)
-![Steps 6-8: Cutting the serial wrapper around gigatoken](figures/followup_step6.png)
+![Steps 0 to 5](figures/steps.png)
+![Steps 6 to 8](figures/followup_step6.png)
 
 ## Result
 
 `compare.py run` on HF Jobs `cpu-performance` (32 vCPU, the row pins 16), base `db5cca3f` against head
 `9355ef08`, 3 interleaved repeats per side. The whole sample goes from **3,715,507.5 to 27,831,053.7 text-tokens/s**,
 a gain of **7.491x (+649.1%)**, outside noise. Every repeat passes `inputs`, `batch_digests`, `cold_launches` and
-`whole_launch`; `tokenize_s` drops from 28.163 s to 3.760 s, and launch to exit drops from 44.6 s to 20.3 s.
+`whole_launch`. The median `tokenize_s` in the results file drops from 28.163 s to 3.760 s, and launch to exit drops
+from 44.6 s to 20.3 s.
 
 | Point | Base text-tokens/s | Head text-tokens/s | Speedup |
 |---|---|---|---|
 | whole sample | 3,715,507.5 | **27,831,053.7** | **7.491** |
 
+Each step's speedup is against the base measured in that step's own run, so the ratios do not divide by the
+3,715,507.5 above.
+
 | Step | Text-tokens/s | vs base |
 |---|---|---|
 | Own fork pool (earlier submission, official run) | 7,054,214.6 | 1.850 |
 | gigatoken bulk encode (Step 5, `c69390cb`, official run) | 19,623,595.6 | 5.113 |
-| + fast `_row_batches`, direct parquet & `fingerprint` (Step 6, `bab0e310`, H2H vs Step 5) | 24,810,234.8 | 1.304x vs Step 5 |
+| + fast `_row_batches`, direct parquet & `fingerprint` (Step 6, `bab0e310`, head-to-head run against Step 5) | 24,810,234.8 | 1.304x vs Step 5, which measured 19.03 M in that run |
 | + overlap init ‖ texts, direct `tokenizer.json`, pinned PyArrow (Step 7, `29207e97`, official run) | 26,436,098.6 | 7.152 |
 | + lazy `fast_text_encoder` & threaded `_row_batches` (Step 8, `9355ef08`, official run) | **27,831,053.7** | **7.491** |
 
