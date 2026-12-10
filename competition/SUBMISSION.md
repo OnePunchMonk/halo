@@ -8,7 +8,7 @@
 - Reference row (optimization tracks): nemotron-3.5-lightning-tokenization-cpu16
 - Best-use tracks: lovable (demo: https://huggingface.co/spaces/OnePunchMonk101010/halo-tokenization-mistral)
 - Team lead: @OnePunchMonk
-- Branch of the public fork that holds the final code: opt-nemotron
+- Branch of the public fork that holds the final code: opt-mistral
 
 ## What changed and why
 
