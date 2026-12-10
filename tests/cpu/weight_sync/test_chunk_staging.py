@@ -167,5 +167,29 @@ def test_a_stale_staging_is_never_matched_to_a_later_syncs_tensors():
     assert torch.equal(second.wire[0].view(torch.float32), torch.ones(4))
 
 
+def test_packed_stager_reuses_arena_across_chunks_and_splits_on_buffer_boundary(monkeypatch):
+    """PackedChunkStager reuses one byte arena across chunks without reallocating and splits buffers on the exact
+    PACKED_BUFFER_BYTES wire boundary."""
+    monkeypatch.setattr(staging_module, "PACKED_BUFFER_BYTES", 32)
+    stager = VLLMWeightSyncClient.CHUNK_STAGER()
+    # Two 20-byte tensors exceed 32 B after the second tensor, so buffer 0 holds 40 B and buffer 1 holds 16 B.
+    first = stager.stage(
+        [
+            ("a", torch.arange(5, dtype=torch.int32)),
+            ("b", torch.arange(5, 10, dtype=torch.int32)),
+            ("c", torch.arange(10, 14, dtype=torch.int32)),
+        ]
+    )
+    assert [buf.numel() for buf in first.wire] == [40, 16]
+    first_ptr = first.wire[0].data_ptr()
+    assert stager.staged_bytes == 56
+
+    second = stager.stage([("d", torch.full((6,), 7, dtype=torch.int32))])
+    assert second.wire[0].data_ptr() == first_ptr, "smaller chunk should reuse the existing packed arena"
+    assert torch.equal(second.wire[0].view(torch.int32), torch.full((6,), 7, dtype=torch.int32))
+    stager.release()
+    assert stager.staged_bytes == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

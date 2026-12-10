@@ -292,6 +292,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self.group_releases_remote_half = False
         self._stager = self.CHUNK_STAGER()
         self._owns_stager = True
+        self._pending_chunk: tuple[AsyncCall, AsyncCall] | None = None
         self._reset_transport_state()
         self.check_server(connection_timeout)
 
@@ -689,6 +690,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def abort_weight_update(self):
         """Close an update the sync opened but cannot finish and drop the buffer; never raises. Once a chunk went
         out there is no state to return to, so the engine stays paused (:meth:`_mark_unusable`)."""
+        self._discard_pending_chunk()
         self.drain_param_buffer()
         self.release_chunk_staging()
         if not self._update_open:
@@ -865,13 +867,39 @@ class WeightSyncClientBase(UpdateStream, ABC):
         except Exception as e:  # a paused server wedges later rollouts, but so does raising
             logger.warning(f"Failed to resume paused {self.BACKEND_NAME} server {context}: {e}")
 
+    def _drain_pending_chunk(self) -> None:
+        """Wait for the previous pipelined chunk's declare and send to finish, surfacing any failure."""
+        pending, self._pending_chunk = self._pending_chunk, None
+        if pending is None:
+            return
+        declared, sent = pending
+        try:
+            self._wait_for_chunk(declared, sent)
+        except Exception as e:
+            self._fail_chunk(e, declared)
+
+    def _discard_pending_chunk(self) -> None:
+        """Give an in-flight pipelined chunk a brief grace period on an abort path without masking the caller's
+        error."""
+        pending, self._pending_chunk = self._pending_chunk, None
+        if pending is None:
+            return
+        declared, sent = pending
+        for call in (sent, declared):
+            if call.is_alive():
+                call.join(SERVER_ERROR_GRACE_S)
+
     def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
-        """Declare and broadcast one chunk, returning once the engine has it; ``final`` marks the last. The send runs
-        on its own thread: NCCL can hold it in the host with no deadline of its own (an SGLang group creates its
-        communicator inside the first broadcast), and the engine's refusal of the chunk must still be read."""
+        """Declare and broadcast one chunk. Chunk 0 (replayable on failure), the final chunk, and shared-stager pool
+        clients wait synchronously for the engine's reply; single-server intermediate chunks return once queued so the
+        next chunk's gather and interleave overlap this chunk's packing, broadcast, and engine ``load_weights``."""
+        self._drain_pending_chunk()
         self.prepare_chunk_send(chunk)
         declared = self.declare_chunk(chunk, final)
         sent = AsyncCall(partial(self.send_chunk_on_sync_device, chunk), name="the chunk's broadcast")
+        if not final and self._chunks_sent > 0 and self._owns_stager:
+            self._pending_chunk = (declared, sent)
+            return
         try:
             self._wait_for_chunk(declared, sent)
         except Exception as e:
@@ -999,8 +1027,10 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def _finish_engine_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
         """Send ``tail`` and close the update; the resume follows."""
         try:
+            self._drain_pending_chunk()
             self._transmit_chunk(tail, final=True)
             self.release_send_buffers()
             self.end_engine_update(flushed=bool(tail), chunks_landed=self._chunks_sent)
         finally:
+            self._discard_pending_chunk()
             self.abandon_update_session()
