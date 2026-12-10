@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import ClassVar
@@ -21,15 +22,17 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag
+from halo.env import parse_flag
 from halo.hardware import current_device
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
+# Overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device. A family turns it
+# on with SHARED_OVERLAP_BY_DEFAULT; HALO_EP_SHARED_OVERLAP=0/1, when set, overrides every family.
+# An unset, blank or misspelled value leaves the family's default.
+_SHARED_OVERLAP_OVERRIDE: bool | None = parse_flag(os.environ.get("HALO_EP_SHARED_OVERLAP", ""))
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
@@ -67,6 +70,9 @@ class EPMoELayerBase(
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
+
+    # Run the shared expert beside the dispatch on a side stream unless HALO_EP_SHARED_OVERLAP says otherwise.
+    SHARED_OVERLAP_BY_DEFAULT: ClassVar[bool] = False
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
@@ -285,11 +291,13 @@ class EPMoELayerBase(
         shared_fn: Callable[[], torch.Tensor] | None,
     ) -> torch.Tensor:
         """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer
-        input and so runs beside the dispatch on a side stream under ``HALO_EP_SHARED_OVERLAP``."""
+        input and so runs beside the dispatch on a side stream where :attr:`SHARED_OVERLAP_BY_DEFAULT` or
+        ``HALO_EP_SHARED_OVERLAP`` turns that on."""
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        overlap = self.SHARED_OVERLAP_BY_DEFAULT if _SHARED_OVERLAP_OVERRIDE is None else _SHARED_OVERLAP_OVERRIDE
+        if overlap and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)

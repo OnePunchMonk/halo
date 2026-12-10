@@ -23,6 +23,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
+    # The shared expert reads only the layer input, so it runs beside the dispatch all-to-all, which an 8x H100 profile
+    # showed almost fully exposed (121 of 125 ms per step at 8k).
+    SHARED_OVERLAP_BY_DEFAULT = True
+
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
         """The latent; the router's input width is the hidden state's, which never reaches the wire."""
