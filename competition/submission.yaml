@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: opt-nemotron
+track: "opt-mistral"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,7 +31,7 @@ track: opt-nemotron
 partner_tracks: [lovable]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "7.49x faster raw-text tokenization via gigatoken bulk encode, threaded Arrow/NumPy batching, and direct local Parquet loading"
+title: "7x faster raw-text tokenization for Mistral Small 4: gigatoken bulk encode, threaded Arrow/NumPy batching, direct local Parquet loading"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "In text mode under the hf backend, Halo tokenized each row with its own tokenizer call inside datasets.map, wrote a shard per worker, concatenated them and read every row back for the rejected-row filter. A fast tokenizer now encodes in a byte-balanced fork pool (halo/data/pipeline/text_encode_pool.py) or, when gigatoken matches the HF tokenizer on Halo's probes, added tokens and first 32 rows, in one threaded gigatoken encode_batch call (halo/data/pipeline/text_bulk_encode.py). Follow-up steps cut the remaining serial wrapper: contiguous untruncated batches use a 1-byte boolean EOS mask + shared ones buffer built across threads, scratch-mode runs return an in-memory Dataset with deterministic fingerprint passed at init (skipping 525 MB throwaway disk I/O and table hashing), single local Parquet files load via pyarrow.parquet.read_table with pinned threads + mmap + deterministic fingerprint, gigatoken loads local tokenizer.json directly while overlapping init with text extraction, and fast_text_encoder serialization is deferred when unused. Ids, rows and order match base bit for bit."
@@ -54,7 +54,7 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-tokenization-cpu16"       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "CPU: HF Jobs cpu-performance, 32 vCPU, 16 pinned"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
