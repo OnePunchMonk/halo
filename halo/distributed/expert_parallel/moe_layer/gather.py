@@ -13,7 +13,12 @@ import torch
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.models.introspection.param_roles import persistent_buffers
-from halo.models.moe.expert_layout import ExpertLayout, to_hub_expert_tensors
+from halo.models.moe.expert_layout import (
+    ExpertLayout,
+    ExpertLayoutKind,
+    interleave_gate_up,
+    to_hub_expert_tensors,
+)
 from halo.models.moe.expert_lora_spec import expert_lora_delta
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.collectives import all_gather_cat, gather_cat_to_rank, group_holds_rank
@@ -163,6 +168,23 @@ class EPGatherMixin:
                     lora_b = materialize_dtensor(getattr(self, f"{attr}_lora_B").data)
                     delta = expert_lora_delta(lora_a, lora_b, self.expert_lora_scaling)
                     local[attr] = (local[attr].float() + delta).to(local[attr].dtype)
+            if (
+                layout.kind is ExpertLayoutKind.INTERLEAVED_GLU
+                and self.expert_tp_size == 1
+                and self.ep_config.ep_size > 1
+            ):
+                gate = next((name for name in ("gate_proj_gmm", "gate_proj") if name in local), None)
+                if gate is not None:
+                    up = gate.replace("gate", "up", 1)
+                    if up in local:
+                        # Interleave each rank's local experts in parallel before the EP gather: halves rank 0's
+                        # interleave work, cuts gate/up collectives from two to one, and makes to_hub_expert_tensors
+                        # a zero-copy pass-through for gate_up_proj.
+                        local["gate_up_proj"] = interleave_gate_up(local.pop(gate), local.pop(up))
+                        if f"{gate}_bias" in local and f"{up}_bias" in local:
+                            local["gate_up_proj_bias"] = interleave_gate_up(
+                                local.pop(f"{gate}_bias"), local.pop(f"{up}_bias")
+                            )
             gathered = self.gather_expert_tensors(local, retain=retain, dst=dst)
             del local
             # On the gather side stream, so the layout transform overlaps the next layer's collectives; only on

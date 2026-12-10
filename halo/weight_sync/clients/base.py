@@ -20,7 +20,12 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from halo.env import env_positive_float
-from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, resolve_sync_device, snapshot_to_sync_device
+from halo.weight_sync.chunking import (
+    PACKED_BUFFER_BYTES,
+    WEIGHT_SYNC_CHUNK_BYTES,
+    resolve_sync_device,
+    snapshot_to_sync_device,
+)
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait, wait_announced, wait_for_calls
 from halo.weight_sync.staging import ChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, PEER_ABSENCE_CAUSES
@@ -675,13 +680,23 @@ class WeightSyncClientBase(UpdateStream, ABC):
 
     def update_named_param(self, name: str, weights: torch.Tensor, *, owned: bool = False):
         """Buffer a snapshot of one gathered param, sending the pending chunk first when it would overflow; ``owned``
-        marks a tensor made for this push, which needs no copy."""
+        marks a tensor made for this push, which needs no copy. Chunk 0 stays synchronous for replayability, so on
+        single-server CUDA syncs it flushes at one packed buffer to start the engine early and let later MoE layers
+        ride in pipelined async chunks."""
+        budget = WEIGHT_SYNC_CHUNK_BYTES
+        if (
+            self._chunks_sent == 0
+            and self._owns_stager
+            and self._sync_device is not None
+            and self._sync_device.type == "cuda"
+        ):
+            budget = min(budget, PACKED_BUFFER_BYTES)
         snapshot = snapshot_to_sync_device(
             name,
             weights,
             device=self.sync_device,
             buffered_bytes=self._buffered_bytes,
-            budget=WEIGHT_SYNC_CHUNK_BYTES,
+            budget=budget,
             flush=self.flush_chunk,
             owned=owned,
         )
