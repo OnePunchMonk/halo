@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): nemotron-3.5-lightning-sft-ep8
 - Best-use tracks: none
 - Team lead: @OnePunchMonk
-- Branch of the public fork that holds the final code: opt-nemotron
+- Branch of the public fork that holds the final code: opt-nemotron-sft
 
 ## What changed and why
 
