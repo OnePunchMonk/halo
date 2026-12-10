@@ -31,17 +31,19 @@ track: "opt-gpt-oss"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Direct EP2 broadcast gather, zero-copy weight handoff, and 4 GiB double-buffered packed vLLM sync"
+title: "Direct EP2 broadcast gather, reusable arena, and pipelined 4 GiB packed vLLM sync"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Six orthogonal optimizations across Halo's weight-sync path for gpt-oss-20b EP=2 -> vLLM 0.32.0:
+  Eight orthogonal optimizations across Halo's weight-sync path for gpt-oss-20b EP=2 -> vLLM 0.32.0:
   (1) EP=2 nccl_safe_broadcast fast path and dst-window skip in gather_cat_to_rank, halving EP gather bytes and cutting 720 reduces to 72 broadcasts;
   (2) zero-copy owned=True handoff in weight_push.py for freshly gathered experts and materialized DTensors, removing ~41.8 GB of redundant snapshot copies;
   (3) 4 GiB default chunk budget (2 * PACKED_NUM_BUFFERS * PACKED_BUFFER_BYTES), activating vLLM's dormant 2-stream packed double-buffering and cutting /update_weights RPCs from ~55 to ~11;
   (4) side-stream to_hub_expert_tensors overlap and single-pass interleave_gate_up;
   (5) skipping post-quiesce complete_snapshots host syncs, empty co-load module scans, and 1 ms poll sleeps;
-  (6) persistent keep-alive requests.Session for retry=False engine RPCs.
+  (6) persistent keep-alive requests.Session for retry=False engine RPCs;
+  (7) reusable packed byte arena in PackedChunkStager with CUDA reader completion events in vllm.py, avoiding repeated 4 GiB allocator churn;
+  (8) 1-chunk-ahead async HTTP declare and NCCL send pipelining on CUDA sync devices in clients/base.py, overlapping chunk N+1 EP gather and packing with chunk N wire transfer.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -78,18 +80,21 @@ run:
 result:
   metric: "median seconds per full 41.8 GB weight sync (steps 3 to 20)"
   unit: "s"
-  baseline: 1.7404
-  value: 1.3557
+  baseline: 0.7412
+  value: 0.4267
   repeats: 1
   seed: 42
   conditions: >-
-    1x1 direct 20-push sync_weights_to_client benchmark on 3x H100 80 GB (vLLM 0.32.0 on GPU 0, EP=2 trainer on NV12 pair GPUs 2,3;
-    unsloth/gpt-oss-20b-BF16 rev cc89b3e7fd423253264883a80a4fa5abc619649f; flex_attention). Full-FT online GRPO OOMs on 80 GB H100
-    (params+grads+AdamWBF16 states ~77.9 GB/rank), so end-to-end 3x3 online GRPO requires H200/B200. Bit-identical serving verified by
+    1x1 direct 20-push sync_weights_to_client benchmark on 3x H100 80 GB SXM5 (full NV18 NVSwitch: vLLM 0.32.0 on GPU 0, EP=2 trainer on GPUs 1,2;
+    unsloth/gpt-oss-20b-BF16 rev cc89b3e7fd423253264883a80a4fa5abc619649f; flex_attention). Earlier 6-optimization checkpoint (ec270159) also measured
+    on 3x H100 PCIe (PHB between vLLM GPU 0 and NV12 trainer pair GPUs 2,3). Full-FT online GRPO OOMs on 80 GB H100 (params+grads+AdamWBF16 states
+    ~77.9 GB/rank), so end-to-end 3x3 online GRPO requires H200/B200. Bit-identical serving verified on head by
     test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2 (max diff 0.0 across 411 tensors).
   points:
-    - {label: "steps 3-20 median sync (41.8 GB BF16, EP=2 -> vLLM)", baseline: 1.7404, value: 1.3557}
-    - {label: "step 1 sync (41.8 GB BF16, EP=2 -> vLLM)", baseline: 1.9159, value: 1.5851}
+    - {label: "H100 SXM5 NV18 steps 3-20 median sync (41.8 GB BF16, EP=2 -> vLLM)", baseline: 0.7412, value: 0.4267}
+    - {label: "H100 SXM5 NV18 step 1 sync (41.8 GB BF16, EP=2 -> vLLM)", baseline: 0.9311, value: 0.6584}
+    - {label: "H100 PCIe PHB steps 3-20 median sync (Phase 1 ec270159)", baseline: 1.7404, value: 1.3557}
+    - {label: "H100 PCIe PHB step 1 sync (Phase 1 ec270159)", baseline: 1.9159, value: 1.5851}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -166,13 +171,15 @@ writeup: "https://huggingface.co/spaces/OnePunchMonk101010/halo-gpt-oss-20b-weig
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts:
+  - "competition/artifacts/h100-sync/sync-sxm5-base.json"
+  - "competition/artifacts/h100-sync/sync-sxm5-head.json"
   - "competition/artifacts/h100-sync/sync-base.json"
   - "competition/artifacts/h100-sync/sync-head.json"
 agents:
   - {name: "Antigravity CLI", model: "Gemini"}
   - {name: "Mistral Vibe CLI", model: "Mistral"}
-notes: "Exact serving parity verified on H100 via tests/gpu/trainers/grpo/test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2 (0.0 max diff on unchanged/restored pushes, 0.0116 nats trainer-engine gap after real step). 105/105 targeted CPU tests passed."
-limitations: "Measured as 1x1 direct 20-push sync_weights_to_client on 80 GB H100 because full-FT AdamWBF16 online GRPO at EP=2 exceeds 80 GB VRAM (~77.9 GB params+grads+optimizer states/rank). Rank 0 peak allocated memory during sync rises from 26.59 to 32.53 GiB (+5.94 GiB) due to the 4 GiB default chunk budget (tunable via HALO_WEIGHT_SYNC_CHUNK_MB)."
+notes: "Exact serving parity verified on H100 SXM5 via tests/gpu/trainers/grpo/test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2 (10/10 checks passed: 0.0 max diff on unchanged/restored pushes across 411 tensors, 0.0135 nats trainer-engine gap after real step). 91/91 weight-sync CPU tests passed on head (105/105 targeted CPU tests passed on Phase 1)."
+limitations: "Measured as 1x1 direct 20-push sync_weights_to_client on 80 GB H100 because full-FT AdamWBF16 online GRPO at EP=2 exceeds 80 GB VRAM (~77.9 GB params+grads+optimizer states/rank). Rank 0 peak allocated memory during sync rises from 26.59 to 36.48 GiB (+9.89 GiB; reserved 28.34 to 43.01 GiB) due to the 4 GiB default chunk budget and 2-slot double-buffered reusable arena (tunable via HALO_WEIGHT_SYNC_CHUNK_MB)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
