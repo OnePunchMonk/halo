@@ -3,9 +3,9 @@
 ## Track
 
 - Track: opt-nemotron
-- Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+- Model: mistralai/Mistral-Small-4-119B-2603
 - Category (optimization tracks): tokenization
-- Reference row (optimization tracks): nemotron-3.5-lightning-tokenization-cpu16
+- Reference row (optimization tracks): mistral-small-4-tokenization-cpu16
 - Best-use tracks: lovable (demo: https://huggingface.co/spaces/OnePunchMonk101010/halo-tokenization-mistral)
 - Team lead: @OnePunchMonk
 - Branch of the public fork that holds the final code: opt-mistral
@@ -63,7 +63,7 @@ a gain of **7.491x (+649.1%)**, outside noise. Every repeat passes `inputs`, `ba
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-tokenization-cpu16
+python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16
 ```
 
 CPU only, 16 pinned CPUs, no GPU. About 2 minutes from an empty scratch root and HF cache.
