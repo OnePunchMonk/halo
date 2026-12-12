@@ -167,7 +167,7 @@ final_review: true
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: "https://huggingface.co/spaces/OnePunchMonk101010/halo-gpt-oss-20b-weight-sync"
+writeup: "https://huggingface.co/spaces/OnePunchMonk101010/halo-gpt-oss-20b-weight-sync-46-percent"
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
