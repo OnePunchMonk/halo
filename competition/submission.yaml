@@ -112,7 +112,7 @@ optimization:
   dataset: "openai/gsm8k"
   subset: "main"
   dataset_reason: "Reference row gpt-oss-20b-weight-sync-ep2 derives from examples/grpo/online/gptoss/online-grpo-gptoss-20b-ep-smoke.yaml."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/AvayaAggarwal/status/2131732113020125358"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
