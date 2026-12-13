@@ -46,7 +46,7 @@ All 5 paired points matched batch digests identically and stayed well within los
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1
 ```
 
-Requires **8× H100 80GB** on one node (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) after building data with `compare.py data nemotron-3.5-lightning-sft-ep8`; takes ~2 minutes per launch once weights are cached.
+Requires **8× H100 80GB** on one node (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) after building data with `compare.py data nemotron-3.5-lightning-sft-ep8`; takes about 12 minutes from an empty cache (weights download and compile on the first launch, ~2 minutes per launch once weights are cached).
 
 ## What it builds on
 
