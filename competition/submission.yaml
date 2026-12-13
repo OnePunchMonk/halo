@@ -128,7 +128,7 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: "Lovable hosts Token Rush, an interactive demo of this optimization for non-technical visitors and engineers (Engineer mode), built from a prompt that holds only the measured numbers. Benchmarks and profiles ran on Hugging Face Jobs CPUs."          # which partner platforms you used, and for what
-  url: "https://huggingface.co/spaces/OnePunchMonk101010/halo-tokenization-mistral"           # where to look at what you built, for example a demo
+  url: "https://halo-tokenization-opt-mistral.lovable.app/"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------

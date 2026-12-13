@@ -6,7 +6,7 @@
 - Model: mistralai/Mistral-Small-4-119B-2603
 - Category (optimization tracks): tokenization
 - Reference row (optimization tracks): mistral-small-4-tokenization-cpu16
-- Best-use tracks: lovable (demo: https://huggingface.co/spaces/OnePunchMonk101010/halo-tokenization-mistral)
+- Best-use tracks: lovable (demo: https://halo-tokenization-opt-mistral.lovable.app/)
 - Team lead: @OnePunchMonk
 - Branch of the public fork that holds the final code: opt-mistral
 
