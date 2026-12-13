@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 560" font-family="Inter, Arial, sans-serif">
+<rect width="900" height="560" fill="#ffffff"/>
+<text x="40" y="62.0" font-size="32" fill="#0f172a">Mistral Small 4 tokenization: 6.795x faster</text>
+<text x="40" y="91.0" font-size="16" fill="#475569">HF Jobs cpu-performance, 16 pinned CPUs, 100k FineWeb-Edu rows, same token ids (all checks ok)</text>
+<rect x="40" y="130" width="300" height="150" rx="12" fill="#f1f5f9" stroke="#1e293b" stroke-width="2"/>
+<text x="60" y="172.0" font-size="22" fill="#0f172a">BEFORE (base db5cca3f)</text>
+<text x="60" y="199.5" font-size="22" fill="#0f172a">3.86 M tokens/s</text>
+<text x="60" y="227.0" font-size="22" fill="#0f172a">1.00x</text>
+<rect x="540" y="130" width="300" height="150" rx="12" fill="#d1fae5" stroke="#047857" stroke-width="2"/>
+<text x="560" y="172.0" font-size="22" fill="#047857">AFTER (opt-mistral)</text>
+<text x="560" y="199.5" font-size="22" fill="#047857">26.24 M tokens/s</text>
+<text x="560" y="227.0" font-size="22" fill="#047857">6.795x</text>
+<text x="360" y="233.0" font-size="48" fill="#1e293b">→</text>
+<rect x="40" y="340" width="260" height="110" rx="12" fill="#dbeafe" stroke="#1d4ed8" stroke-width="2"/>
+<text x="55" y="380.0" font-size="18" fill="#1e3a8a">1. gigatoken bulk encode</text>
+<text x="55" y="402.5" font-size="18" fill="#1e3a8a">(Rust, runs without the GIL)</text>
+<rect x="330" y="340" width="260" height="110" rx="12" fill="#dbeafe" stroke="#1d4ed8" stroke-width="2"/>
+<text x="345" y="380.0" font-size="18" fill="#1e3a8a">2. Threaded Arrow/NumPy batching</text>
+<rect x="620" y="340" width="260" height="110" rx="12" fill="#dbeafe" stroke="#1d4ed8" stroke-width="2"/>
+<text x="635" y="380.0" font-size="18" fill="#1e3a8a">3. Direct local Parquet load</text>
+<text x="635" y="402.5" font-size="18" fill="#1e3a8a">(no extra copy)</text>
+<text x="40" y="498.0" font-size="18" fill="#047857">Checks: inputs ok · batch_digests ok · cold_launches ok · whole_launch ok</text>
+<text x="40" y="526.0" font-size="16" fill="#475569">Tokenizer: mistralai/Mistral-Small-4-119B-2603 · Data: HuggingFaceFW/fineweb-edu sample-10BT</text>
+</svg>

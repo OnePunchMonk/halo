@@ -38,8 +38,7 @@ Follow-up Steps 6–8 removed the remaining serial wrapper around gigatoken:
   runs concurrently on a background thread with `extract_kept_texts` while deferring `fast_text_encoder`'s 17.3 MB
   `to_str()` + SHA-256 when gigatoken wins in scratch mode (`halo/data/preprocessed/tokenization.py`).
 
-![Before and after](figures/tokenize.png)
-![Steps 6-8: Cutting the serial wrapper around gigatoken](figures/followup_step6.png)
+![Before and after](figures/mistral-before-after.svg)
 
 ## Result
 
