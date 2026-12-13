@@ -111,7 +111,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "Reference row nemotron-3.5-lightning-sft-ep8 specifies HuggingFaceH4/ultrachat_200k (train_sft, rev 8049631c405ae6576f93f445c6b8166f76f5505a)."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/AvayaAggarwal/status/2131731554959516123"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
