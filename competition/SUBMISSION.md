@@ -60,7 +60,7 @@ run-to-run variation on shared HF CPUs.
 python scripts/benchmarks/reference/compare.py measure mistral-small-4-tokenization-cpu16
 ```
 
-CPU only, 16 pinned CPUs, no GPU. About 2 minutes from an empty scratch root and HF cache.
+CPU only, 16 pinned CPUs, no GPU. About 3 minutes from an empty scratch root and HF cache.
 
 ## What it builds on
 
