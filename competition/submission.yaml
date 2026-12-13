@@ -183,7 +183,7 @@ artifacts:
 agents:
   - {name: "Antigravity CLI", model: "Gemini"}
   - {name: "Mistral Vibe CLI", model: "Mistral"}
-notes: "Exact serving parity verified on H100 SXM5 via tests/gpu/trainers/grpo/test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2 (PASS, 0.0 max diff across 411 tensors). 113/113 in-image CPU unit tests passed."
+notes: "run.command is the trainer launch line of reference row gpt-oss-20b-weight-sync-ep2, which fits on H200 or B200 but not on 80 GB H100. The result block is from a direct 20-push sync_weights_to_client benchmark on 3x H100 SXM5; its timing script was not kept, so only the result files are in competition/artifacts/h100-sync/. Exact serving parity verified on H100 SXM5 via tests/gpu/trainers/grpo/test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2 (PASS, 0.0 max diff across 411 tensors). 113/113 in-image CPU unit tests passed."
 limitations: "Measured as 1x1 direct sync_weights_to_client on 80 GB H100 because full-FT AdamWBF16 online GRPO at EP=2 exceeds 80 GB VRAM (~77.9 GB params+grads+optimizer states/rank). Rank 0 peak allocated memory during sync rises from 26.59 to 41.43 GiB (+14.84 GiB; reserved 28.34 to 45.36 GiB) at the 6 GiB default chunk budget (tunable via HALO_WEIGHT_SYNC_CHUNK_MB; 4096 MB gives 0.4276 s at 35.99/41.19 GiB)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

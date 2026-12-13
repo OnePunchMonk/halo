@@ -45,7 +45,7 @@ On an earlier 3× H100 PCIe host (PHB between vLLM GPU 0 and NV12 trainer pair G
 torchrun --nproc_per_node=2 scripts/training/grpo/online.py scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml --output_dir=/tmp/halo-gptoss-sync
 ```
 
-Requires 3 GPUs on one node (1 vLLM server + 2 EP=2 trainer GPUs; H200/B200 for full-FT online GRPO, or direct 20-push `sync_weights_to_client` on 80 GB H100). Takes ~5 minutes for a 20-push comparison once images and model are cached.
+Requires 3 GPUs on one node (1 vLLM server + 2 EP=2 trainer GPUs; H200/B200 for full-FT online GRPO, or direct 20-push `sync_weights_to_client` on 80 GB H100). This is the trainer launch line of the reference row `gpt-oss-20b-weight-sync-ep2`; the full run fits on H200 or B200, not on 80 GB H100. The numbers above come from a direct 20-push `sync_weights_to_client` benchmark on 3x H100 SXM5, which is not the row's full training run; the timing script for it was not kept, so only its result files (`competition/artifacts/h100-sync/`) are included. A 20-push comparison takes about 5 minutes once images and model are cached.
 
 ## What it builds on
 
