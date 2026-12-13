@@ -2,7 +2,7 @@
 
 ## Track
 
-- Track: opt-nemotron
+- Track: opt-mistral
 - Model: mistralai/Mistral-Small-4-119B-2603
 - Category (optimization tracks): tokenization
 - Reference row (optimization tracks): mistral-small-4-tokenization-cpu16

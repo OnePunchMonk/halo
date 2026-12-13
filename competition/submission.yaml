@@ -162,7 +162,7 @@ writeup: "https://huggingface.co/spaces/OnePunchMonk101010/halo-tokenization-mis
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: [competition/results/mistral-small-4-tokenization-cpu16.json]       # paths with logs, traces or profiles
+artifacts: [competition/results/nemotron-3.5-lightning-tokenization-cpu16.json]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Mistral Vibe", model: "mistral-large-4-0"}, {name: "Cursor Agent", model: "auto"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: "Only text mode with a fast (Rust) HF tokenizer takes the new paths; slow tokenizers, the gigatoken backend, chat and vision data keep the row map. Gigatoken equivalence is checked on Halo's fixed probes, every added token, and the split's first 32 rows (not every row in code, though compare.py verified all 100,000 rows' batch_digests bit-for-bit on every launch). Remaining 20.3 s launch time is mostly process start, imports, tokenizer load, and digest hashing. Measured on HF Jobs CPUs, not on the judges' machine."     # free form: where it does not help, what it costs, what you did not test
