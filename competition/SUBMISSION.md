@@ -44,21 +44,16 @@ Follow-up Steps 6–8 removed the remaining serial wrapper around gigatoken:
 ## Result
 
 `compare.py run` on HF Jobs `cpu-performance` (32 vCPU, the row pins 16), base `db5cca3f` against head
-`9355ef08`, 3 interleaved repeats per side. The whole sample goes from **3,715,507.5 to 27,831,053.7 text-tokens/s**,
-a gain of **7.491x (+649.1%)**, outside noise. Every repeat passes `inputs`, `batch_digests`, `cold_launches` and
-`whole_launch`; `tokenize_s` drops from 28.163 s to 3.760 s, and launch to exit drops from 44.6 s to 20.3 s.
+`b4f04a12`, 3 interleaved repeats per side. The whole sample goes from **3,861,295.3 to 26,236,100.1 text-tokens/s**,
+a gain of **6.795x (+579.5%)**, outside noise. Every repeat passes `inputs`, `batch_digests`, `cold_launches` and
+`whole_launch`; `tokenize_s` drops from 27.100 s to 3.988 s, and launch to exit drops from 43.5 s to 20.6 s.
+The full output is `competition/results/mistral-small-4-tokenization-cpu16.json`. An earlier run of the same row,
+before the last doc-only commits, measured 3,815,688.2 to 26,641,288.5 (6.982x); the 2.7% gap between the two is
+run-to-run variation on shared HF CPUs.
 
 | Point | Base text-tokens/s | Head text-tokens/s | Speedup |
 |---|---|---|---|
-| whole sample | 3,715,507.5 | **27,831,053.7** | **7.491** |
-
-| Step | Text-tokens/s | vs base |
-|---|---|---|
-| Own fork pool (earlier submission, official run) | 7,054,214.6 | 1.850 |
-| gigatoken bulk encode (Step 5, `c69390cb`, official run) | 19,623,595.6 | 5.113 |
-| + fast `_row_batches`, direct parquet & `fingerprint` (Step 6, `bab0e310`, H2H vs Step 5) | 24,810,234.8 | 1.304x vs Step 5 |
-| + overlap init ‖ texts, direct `tokenizer.json`, pinned PyArrow (Step 7, `29207e97`, official run) | 26,436,098.6 | 7.152 |
-| + lazy `fast_text_encoder` & threaded `_row_batches` (Step 8, `9355ef08`, official run) | **27,831,053.7** | **7.491** |
+| whole sample | 3,861,295.3 | **26,236,100.1** | **6.795** |
 
 ## How to reproduce
 
@@ -86,7 +81,7 @@ For this row only, every row was checked, by the judge rather than by the code: 
 digest of all 100,000 rows against base on every launch, and it matched on all of them. That says nothing about
 other tokenizers or data.
 
-What is left of the 20.3 s launch is mostly process start, imports, tokenizer load and digest hashing. Measured
+What is left of the 20.6 s launch is mostly process start, imports, tokenizer load and digest hashing. Measured
 on HF Jobs CPUs, not on the judges' machine.
 
 ## Acknowledgment
